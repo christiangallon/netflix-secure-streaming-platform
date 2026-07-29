@@ -1,0 +1,149 @@
+---
+# ===========================================================================
+# Playbook: configure the streaming origin fleet
+# ===========================================================================
+# Usage:
+#   export AWS_REGION=us-east-1
+#   export ANSIBLE_SSM_BUCKET=$(cd ../terraform && terraform output -raw logs_bucket_name)
+#   ansible-playbook playbooks/streaming_server.yml
+#
+#   # canary one AZ first
+#   ansible-playbook playbooks/streaming_server.yml --limit az_us_east_1a
+#
+#   # what would change, without changing it
+#   ansible-playbook playbooks/streaming_server.yml --check --diff
+#
+# Rolling strategy: 25% of the fleet at a time, and the play aborts entirely if
+# a single batch fails. A configuration change that breaks the origin must stop
+# after taking out a quarter of the capacity, not after taking out all of it --
+# that is the whole reason `serial` exists and the reason max_fail_percentage is
+# 0 rather than a "tolerant" number.
+
+- name: Configure streaming origin nodes
+  hosts: role_streaming_origin
+  become: true
+  serial: "25%"
+  max_fail_percentage: 0
+  any_errors_fatal: false
+  gather_facts: true
+
+  vars:
+    # The instance is pulled out of the load balancer for the duration of its
+    # own batch. Doing this explicitly, rather than relying on the health check
+    # to notice, means viewers are moved off the node *before* nginx reloads
+    # instead of experiencing the reload and then being moved.
+    drain_from_load_balancer: true
+    drain_wait_seconds: 20
+
+  pre_tasks:
+    - name: Show what this batch will touch
+      ansible.builtin.debug:
+        msg: >-
+          Configuring {{ ansible_play_batch | length }} of
+          {{ ansible_play_hosts_all | length }} origin node(s):
+          {{ ansible_play_batch | join(', ') }}
+      run_once: true
+      tags: [always]
+
+    - name: Confirm the node is reachable and is what the inventory claims
+      ansible.builtin.assert:
+        that:
+          - instance_id is defined
+          - instance_id is match('^i-[0-9a-f]+$')
+        fail_msg: >-
+          Host {{ inventory_hostname }} has no usable instance id. The aws_ec2
+          inventory plugin must be the source of truth here -- a hand-written
+          host entry would bypass the tag filters that keep this playbook
+          inside the project.
+      tags: [always]
+
+    - name: Record the pre-change nginx version and uptime
+      ansible.builtin.command:
+        cmd: nginx -v
+      register: nginx_version_before
+      changed_when: false
+      failed_when: false
+      tags: [always]
+
+    - name: Drain the node from the target group
+      # Deregistering sets the target to `draining`, which lets in-flight
+      # segment requests complete (deregistration_delay in terraform/ec2.tf)
+      # while new viewers are routed elsewhere.
+      ansible.builtin.command:
+        cmd: >-
+          aws elbv2 deregister-targets
+          --target-group-arn {{ target_group_arn }}
+          --targets Id={{ instance_id }}
+          --region {{ aws_region }}
+      delegate_to: localhost
+      become: false
+      when:
+        - drain_from_load_balancer
+        - target_group_arn | default('') | length > 0
+        - not ansible_check_mode
+      changed_when: true
+      tags: [drain]
+
+    - name: Allow in-flight segment requests to complete
+      ansible.builtin.pause:
+        seconds: "{{ drain_wait_seconds }}"
+      when:
+        - drain_from_load_balancer
+        - target_group_arn | default('') | length > 0
+        - not ansible_check_mode
+      tags: [drain]
+
+  roles:
+    - role: streaming
+      tags: [streaming]
+
+  post_tasks:
+    - name: Return the node to the target group
+      ansible.builtin.command:
+        cmd: >-
+          aws elbv2 register-targets
+          --target-group-arn {{ target_group_arn }}
+          --targets Id={{ instance_id }}
+          --region {{ aws_region }}
+      delegate_to: localhost
+      become: false
+      when:
+        - drain_from_load_balancer
+        - target_group_arn | default('') | length > 0
+        - not ansible_check_mode
+      changed_when: true
+      tags: [drain]
+
+    - name: Wait for the load balancer to report the target healthy
+      # The batch is not finished when Ansible finishes; it is finished when the
+      # ALB agrees the node can take viewers. Without this gate, `serial` moves
+      # on to the next 25% while the previous batch is still unhealthy, and the
+      # fleet can end up with far less capacity than intended.
+      ansible.builtin.command:
+        cmd: >-
+          aws elbv2 describe-target-health
+          --target-group-arn {{ target_group_arn }}
+          --targets Id={{ instance_id }}
+          --query 'TargetHealthDescriptions[0].TargetHealth.State'
+          --output text
+          --region {{ aws_region }}
+      delegate_to: localhost
+      become: false
+      register: target_health
+      until: target_health.stdout | trim == 'healthy'
+      retries: 20
+      delay: 15
+      changed_when: false
+      when:
+        - drain_from_load_balancer
+        - target_group_arn | default('') | length > 0
+        - not ansible_check_mode
+      tags: [drain, verify]
+
+    - name: Summarise the batch
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }} ({{ instance_id }}, {{ availability_zone | default('?') }})
+          configured and healthy --
+          {{ (nginx_version_before.stderr | default('nginx version unknown')) | trim }}
+      tags: [always]

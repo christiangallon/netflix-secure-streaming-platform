@@ -1,0 +1,47 @@
+---
+# ===========================================================================
+# roles/streaming -- handlers
+# ===========================================================================
+# Reload, never restart, unless the change genuinely requires it.
+#
+# `nginx -s reload` forks new workers with the new configuration and lets the
+# old workers finish their in-flight requests. On a streaming origin those
+# in-flight requests are segment downloads: restarting instead of reloading
+# turns a routine config change into a visible rebuffer for every viewer
+# currently attached to the node.
+
+- name: Validate nginx configuration
+  ansible.builtin.command:
+    cmd: nginx -t
+  changed_when: false
+  listen: Reload nginx
+
+- name: Reload nginx
+  ansible.builtin.systemd:
+    name: nginx
+    state: reloaded
+  listen: Reload nginx
+
+- name: Restart nginx
+  # Only for changes a reload cannot pick up -- worker_rlimit_nofile, a new
+  # listen socket, or a module load. Callers should prefer "Reload nginx".
+  ansible.builtin.systemd:
+    name: nginx
+    state: restarted
+    daemon_reload: true
+
+- name: Restart the CloudWatch agent
+  # The agent is restarted rather than reloaded because it re-reads its JSON
+  # configuration only at start-up. It carries no viewer traffic, so a restart
+  # costs nothing more than a few seconds of metric gap.
+  ansible.builtin.systemd:
+    name: amazon-cloudwatch-agent
+    state: restarted
+    enabled: true
+
+- name: Restart node_exporter
+  ansible.builtin.systemd:
+    name: node_exporter
+    state: restarted
+    daemon_reload: true
+    enabled: true

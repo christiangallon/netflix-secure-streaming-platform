@@ -1,0 +1,262 @@
+---
+# ===========================================================================
+# roles/streaming -- configure a streaming origin node
+# ===========================================================================
+# This role owns everything between "an EC2 instance exists" and "the ALB
+# health check passes". The launch-template user-data in
+# terraform/templates/streaming_bootstrap.sh.tftpl gets a node to a
+# minimally-serving state at first boot so that autoscaling is fast; this role
+# is the authoritative, idempotent, re-runnable definition of the same state.
+# Where the two disagree, this role wins -- run it after any bootstrap change.
+
+- name: Assert the host is a supported platform
+  # A silent no-op on the wrong distro is worse than a hard failure: it
+  # produces a node the ALB will happily send viewers to.
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['os_family'] == 'RedHat'
+      - ansible_facts['distribution_major_version'] | int >= 2023
+    fail_msg: >-
+      roles/streaming targets Amazon Linux 2023 (dnf, nginx 1.24, systemd).
+      Detected {{ ansible_facts['distribution'] }}
+      {{ ansible_facts['distribution_version'] }}.
+    success_msg: "Platform check passed: {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}"
+  tags: [always]
+
+- name: Install streaming and agent packages
+  ansible.builtin.dnf:
+    name: "{{ streaming_packages }}"
+    state: present
+    update_cache: true
+  register: streaming_packages_installed
+  retries: 3
+  delay: 10
+  until: streaming_packages_installed is succeeded
+  tags: [packages]
+
+- name: Apply pending security updates only
+  # Security-only rather than a blanket upgrade: an unplanned minor version
+  # bump of a media library mid-event is its own outage. Full patching happens
+  # through a new AMI and an instance refresh.
+  ansible.builtin.dnf:
+    name: "*"
+    state: latest
+    security: true
+    exclude:
+      - kernel*
+  register: streaming_security_updates
+  changed_when: streaming_security_updates.results | length > 0
+  tags: [packages, patching]
+
+- name: Create the streaming service group
+  ansible.builtin.group:
+    name: "{{ streaming_service_group }}"
+    system: true
+    state: present
+  tags: [users]
+
+- name: Create the unprivileged streaming service account
+  ansible.builtin.user:
+    name: "{{ streaming_service_user }}"
+    group: "{{ streaming_service_group }}"
+    system: true
+    shell: /sbin/nologin
+    create_home: false
+    comment: "Streaming origin service account (no interactive login)"
+  tags: [users]
+
+- name: Create content, cache and TLS directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default(streaming_service_user) }}"
+    group: "{{ item.group | default(streaming_service_group) }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ streaming_root }}", mode: "0755" }
+    - { path: "{{ streaming_root }}/manifests", mode: "0755" }
+    - { path: "{{ streaming_root }}/segments", mode: "0755" }
+    - { path: "{{ streaming_cache_root }}", owner: nginx, group: nginx, mode: "0750" }
+    # 0700: the private key lives here and only root reads it. nginx reads the
+    # key as root during startup, before it drops to the worker user.
+    - { path: "{{ streaming_tls_dir }}", owner: root, group: root, mode: "0700" }
+  tags: [filesystem]
+
+# ---------------------------------------------------------------------------
+# TLS between the ALB and the origin
+# ---------------------------------------------------------------------------
+# The ALB does not verify the origin certificate, so a self-signed cert is
+# sufficient *and* correct here -- the trust decision is made by the security
+# group and the VPC, not by PKI. What matters is that the hop is encrypted:
+# unencrypted internal traffic is how a single compromised subnet becomes a
+# fleet-wide content leak.
+
+- name: Check whether an origin TLS certificate already exists
+  ansible.builtin.stat:
+    path: "{{ streaming_tls_dir }}/origin.crt"
+  register: streaming_tls_cert
+  tags: [tls]
+
+- name: Generate the origin TLS key and certificate
+  # Guarded by the stat above so re-running the role does not roll the
+  # certificate and force every ALB backend connection to be re-established.
+  ansible.builtin.command:
+    cmd: >-
+      openssl req -x509 -nodes -newkey rsa:2048
+      -keyout {{ streaming_tls_dir }}/origin.key
+      -out {{ streaming_tls_dir }}/origin.crt
+      -days 3650 -subj "/CN={{ streaming_server_name }}/O={{ project_name }}"
+      -addext "subjectAltName=DNS:{{ streaming_server_name }},IP:{{ ansible_facts['default_ipv4']['address'] }}"
+  args:
+    creates: "{{ streaming_tls_dir }}/origin.crt"
+  when: not streaming_tls_cert.stat.exists
+  notify: Reload nginx
+  tags: [tls]
+
+- name: Enforce private key permissions
+  ansible.builtin.file:
+    path: "{{ streaming_tls_dir }}/origin.key"
+    owner: root
+    group: root
+    mode: "0600"
+  tags: [tls]
+
+- name: Generate strong DH parameters for perfect forward secrecy
+  # ffdhe2048 is the RFC 7919 named group: standardised, audited, and instant
+  # to install -- unlike `openssl dhparam 2048`, which can block a play for
+  # minutes on a low-entropy instance during a scale-out event.
+  ansible.builtin.get_url:
+    url: https://ssl-config.mozilla.org/ffdhe2048.txt
+    dest: "{{ streaming_tls_dir }}/dhparam.pem"
+    owner: root
+    group: root
+    mode: "0644"
+  register: streaming_dhparam
+  failed_when: false
+  tags: [tls]
+
+- name: Fall back to locally generated DH parameters if the download failed
+  ansible.builtin.command:
+    cmd: openssl dhparam -out {{ streaming_tls_dir }}/dhparam.pem 2048
+  args:
+    creates: "{{ streaming_tls_dir }}/dhparam.pem"
+  when: streaming_dhparam is failed or not (streaming_dhparam.changed | default(false))
+  changed_when: true
+  tags: [tls]
+
+# ---------------------------------------------------------------------------
+# nginx
+# ---------------------------------------------------------------------------
+
+- name: Deploy the streaming origin nginx configuration
+  ansible.builtin.template:
+    src: nginx.conf.j2
+    dest: /etc/nginx/nginx.conf
+    owner: root
+    group: root
+    mode: "0644"
+    # Never install a configuration that nginx would refuse to load: a failed
+    # validation leaves the running config untouched instead of taking the
+    # node out of rotation on reload.
+    validate: nginx -t -c %s
+    backup: true
+  notify: Reload nginx
+  tags: [nginx, config]
+
+- name: Remove the default distribution vhosts
+  # Amazon Linux ships a default server on :80 that answers anything. Left in
+  # place it responds to direct-to-origin probes and to host-header attacks.
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/nginx/conf.d/default.conf
+    - /usr/share/nginx/html/index.html
+    - /usr/share/nginx/html/50x.html
+  notify: Reload nginx
+  tags: [nginx, hardening]
+
+- name: Publish a static health endpoint document
+  # A file rather than a `return 200` so that the health check exercises the
+  # filesystem and the worker's file cache, not just the request router. A
+  # node with a wedged EBS volume must fail its health check.
+  ansible.builtin.copy:
+    dest: "{{ streaming_root }}/healthz"
+    content: |
+      {"status":"ok","service":"{{ project_name }}-origin","managed_by":"ansible"}
+    owner: "{{ streaming_service_user }}"
+    group: "{{ streaming_service_group }}"
+    mode: "0644"
+  tags: [nginx]
+
+- name: Configure log rotation for the streaming logs
+  # Segment access logs are enormous. Without an explicit policy the root
+  # volume fills, nginx starts failing writes, and the fleet fails health
+  # checks for a reason that looks nothing like "disk full".
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/streaming
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {{ streaming_access_log }} {{ streaming_error_log }} {
+          daily
+          rotate 7
+          missingok
+          notifempty
+          compress
+          delaycompress
+          sharedscripts
+          dateext
+          postrotate
+              /bin/kill -USR1 $(cat /run/nginx.pid 2>/dev/null) 2>/dev/null || true
+          endscript
+      }
+  tags: [logging]
+
+- name: Enable and start the streaming and agent services
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop:
+    - nginx
+    - amazon-ssm-agent
+    - chronyd
+  tags: [services]
+
+# ---------------------------------------------------------------------------
+# Verification -- a play that reports "ok" without proving the node serves
+# traffic is a play that hands broken nodes to the load balancer.
+# ---------------------------------------------------------------------------
+
+- name: Wait for the origin TLS listener to accept connections
+  ansible.builtin.wait_for:
+    port: "{{ streaming_https_port }}"
+    host: 127.0.0.1
+    timeout: 60
+    state: started
+  tags: [verify]
+
+- name: Verify the health endpoint answers over TLS
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ streaming_https_port }}/healthz"
+    validate_certs: false # self-signed by design, see the TLS block above
+    return_content: true
+    status_code: 200
+  register: streaming_health
+  retries: 5
+  delay: 3
+  until: streaming_health.status == 200
+  changed_when: false
+  tags: [verify]
+
+- name: Report the verified origin state
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} serving on :{{ streaming_https_port }}
+      ({{ ansible_facts['processor_vcpus'] }} vCPU,
+      nginx workers={{ streaming_worker_processes }},
+      health={{ streaming_health.content | trim }})
+  tags: [verify]

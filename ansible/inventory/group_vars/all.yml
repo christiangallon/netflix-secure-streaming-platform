@@ -1,0 +1,74 @@
+---
+# ===========================================================================
+# Connection and platform-wide variables
+# ===========================================================================
+# These apply to every host discovered by the aws_ec2 inventory plugin.
+
+# --- Connection -------------------------------------------------------------
+# Session Manager instead of SSH. This is the single most important line in
+# the Ansible configuration: it is what allows terraform/security_groups.tf to
+# contain no inbound port 22 rule at all, and what makes every command
+# executed against a production origin appear in CloudTrail attributed to a
+# named IAM principal.
+ansible_connection: aws_ssm
+ansible_aws_ssm_region: "{{ lookup('env', 'AWS_REGION') | default('us-east-1', true) }}"
+
+# The SSM connection plugin stages file transfers through S3. It reuses the
+# platform logs bucket, which already blocks public access, denies insecure
+# transport, and is covered by the lifecycle policy -- so transfer artefacts
+# inherit the same controls as everything else rather than needing a new
+# bucket with new gaps.
+ansible_aws_ssm_bucket_name: "{{ lookup('env', 'ANSIBLE_SSM_BUCKET') }}"
+ansible_aws_ssm_s3_addressing_style: virtual
+ansible_aws_ssm_plugin: /usr/local/bin/session-manager-plugin
+
+# Amazon Linux 2023 ships Python 3.9+ at this path; pinning it avoids the
+# interpreter-discovery round trip on every host.
+ansible_python_interpreter: /usr/bin/python3
+
+# Everything that changes system state needs root. Sessions start as ssm-user.
+ansible_become: true
+ansible_become_method: sudo
+
+# --- Platform identity ------------------------------------------------------
+# Keep these in step with terraform/variables.tf; they only affect names,
+# paths and tags, never security decisions.
+project_name: netflix-stream
+environment_name: prod
+name_prefix: "{{ project_name }}-{{ environment_name }}"
+aws_region: "{{ lookup('env', 'AWS_REGION') | default('us-east-1', true) }}"
+
+# --- Network facts shared with Terraform and the Kubernetes NetworkPolicies -
+vpc_cidr: "10.40.0.0/16"
+public_subnet_cidrs:
+  - "10.40.0.0/20"
+  - "10.40.16.0/20"
+  - "10.40.32.0/20"
+private_subnet_cidrs:
+  - "10.40.48.0/20"
+  - "10.40.64.0/20"
+  - "10.40.80.0/20"
+isolated_subnet_cidrs:
+  - "10.40.96.0/20"
+  - "10.40.112.0/20"
+  - "10.40.128.0/20"
+
+# --- Service ports ----------------------------------------------------------
+# The origin listens on 8443 (TLS) because the ALB terminates the public
+# 443 listener; 9100 is node_exporter, reachable only from the monitoring
+# security group.
+streaming_https_port: 8443
+node_exporter_port: 9100
+metrics_bind_address: "0.0.0.0"
+
+# --- Observability ----------------------------------------------------------
+cloudwatch_metric_namespace: "{{ project_name }}/streaming"
+cloudwatch_log_group: "/{{ project_name }}/{{ environment_name }}/streaming"
+
+# --- Load-balancer integration ---------------------------------------------
+# Populated from Terraform so a rolling config change can drain a node before
+# touching it:
+#   export TARGET_GROUP_ARN=$(cd ../terraform && terraform output -raw target_group_arn)
+# Left undefined the drain/register steps are skipped and the playbook relies
+# on the ALB health check alone -- acceptable for a canary, not for the fleet.
+target_group_arn: "{{ lookup('env', 'TARGET_GROUP_ARN') | default('', true) }}"

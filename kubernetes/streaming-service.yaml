@@ -1,0 +1,113 @@
+---
+# ---------------------------------------------------------------------------
+# Public-facing Service for the streaming API.
+#
+# ClusterIP (not LoadBalancer): the Ingress below provisions the ALB, which is
+# where WAF, TLS termination and access logging live. Creating a second
+# LoadBalancer here would bypass every one of those controls.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: streaming-api
+  namespace: streaming
+  labels:
+    app.kubernetes.io/name: streaming-api
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: streaming-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
+  # Route only to Ready pods so a draining pod stops receiving segment requests.
+  publishNotReadyAddresses: false
+  # Keep traffic in-zone where possible: cuts cross-AZ data transfer cost and
+  # shaves ~1-2ms off segment latency.
+  internalTrafficPolicy: Local
+
+---
+# ---------------------------------------------------------------------------
+# Metrics-only Service. Headless, never exposed through the Ingress.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Service
+metadata:
+  name: streaming-api-metrics
+  namespace: streaming
+  labels:
+    app.kubernetes.io/name: streaming-api
+    app.kubernetes.io/component: metrics
+spec:
+  type: ClusterIP
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: streaming-api
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+
+---
+# ---------------------------------------------------------------------------
+# Ingress -> AWS Load Balancer Controller -> internet-facing ALB
+#
+# Prerequisites (installed once per cluster):
+#   helm repo add eks https://aws.github.io/eks-charts
+#   helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
+#     -n kube-system --set clusterName=<cluster> \
+#     --set serviceAccount.create=false \
+#     --set serviceAccount.name=aws-load-balancer-controller
+#
+# Security-relevant annotations:
+#   wafv2-acl-arn        attaches the same web ACL that protects the origin ALB
+#   ssl-redirect         forces HTTPS
+#   ssl-policy           TLS 1.2+ only
+#   load-balancer-attributes  enables access logging and strict desync
+#                             mitigation (request-smuggling defence)
+# ---------------------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: streaming-api
+  namespace: streaming
+  annotations:
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    # Replace with the ARN from `terraform output waf_web_acl_arn`.
+    alb.ingress.kubernetes.io/wafv2-acl-arn: >-
+      arn:aws:wafv2:us-east-1:ACCOUNT_ID:regional/webacl/netflix-stream-prod-web-acl/REPLACE
+    alb.ingress.kubernetes.io/load-balancer-attributes: >-
+      access_logs.s3.enabled=true,
+      access_logs.s3.bucket=netflix-stream-prod-logs-REPLACE,
+      access_logs.s3.prefix=alb-access-logs/eks-ingress,
+      routing.http.drop_invalid_header_fields.enabled=true,
+      routing.http.desync_mitigation_mode=strictest,
+      idle_timeout.timeout_seconds=120
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: "10"
+    alb.ingress.kubernetes.io/healthy-threshold-count: "2"
+    alb.ingress.kubernetes.io/unhealthy-threshold-count: "3"
+    alb.ingress.kubernetes.io/target-group-attributes: >-
+      deregistration_delay.timeout_seconds=30,
+      load_balancing.algorithm.type=least_outstanding_requests
+    alb.ingress.kubernetes.io/tags: >-
+      Project=netflix-stream,Environment=prod,ManagedBy=aws-load-balancer-controller
+spec:
+  ingressClassName: alb
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: streaming-api
+                port:
+                  name: http

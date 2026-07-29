@@ -1,0 +1,95 @@
+---
+# ---------------------------------------------------------------------------
+# streaming namespace
+#
+# Pod Security Admission is enforced at the namespace level in `restricted`
+# mode: no privileged containers, no host namespaces, no root, seccomp
+# required. This is the single highest-leverage Kubernetes control available
+# and it is applied as `enforce` (not just `warn`) deliberately.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: streaming
+  labels:
+    name: streaming
+    environment: prod
+    app.kubernetes.io/part-of: netflix-secure-streaming-platform
+    # Pod Security Standards
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    owner: cloud-security-engineering
+    runbook: docs/runbook.md
+
+---
+# ---------------------------------------------------------------------------
+# ServiceAccount bound to an IAM role via IRSA.
+#
+# Replace ACCOUNT_ID with the target account, or render with:
+#   sed -i "s/ACCOUNT_ID/$(aws sts get-caller-identity --query Account --output text)/" \
+#     kubernetes/namespace.yaml
+#
+# The role ARN is emitted by `terraform output irsa_streaming_role_arn`.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: streaming-api
+  namespace: streaming
+  labels:
+    app.kubernetes.io/name: streaming-api
+  annotations:
+    eks.amazonaws.com/role-arn: arn:aws:iam::ACCOUNT_ID:role/netflix-stream-prod-irsa-streaming-api
+    eks.amazonaws.com/sts-regional-endpoints: "true"
+# Do not mount the SA token unless the pod actually calls the Kubernetes API.
+# Overridden to true only where needed.
+automountServiceAccountToken: false
+
+---
+# ---------------------------------------------------------------------------
+# Resource quota — prevents a runaway transcode job (or a compromised pod
+# mining crypto) from consuming the whole node group.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: streaming-quota
+  namespace: streaming
+spec:
+  hard:
+    requests.cpu: "40"
+    requests.memory: 80Gi
+    limits.cpu: "80"
+    limits.memory: 160Gi
+    pods: "100"
+    services.loadbalancers: "2"
+    persistentvolumeclaims: "10"
+
+---
+# ---------------------------------------------------------------------------
+# LimitRange — every container gets a default request/limit even if the author
+# forgot, so the scheduler always has usable information.
+# ---------------------------------------------------------------------------
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: streaming-limits
+  namespace: streaming
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 512Mi
+      defaultRequest:
+        cpu: 200m
+        memory: 256Mi
+      max:
+        cpu: "4"
+        memory: 8Gi
+      min:
+        cpu: 50m
+        memory: 64Mi

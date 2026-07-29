@@ -1,0 +1,36 @@
+---
+# ===========================================================================
+# roles/security -- handlers
+# ===========================================================================
+
+- name: Reload sshd
+  # Reload rather than restart: even though sshd is normally stopped on these
+  # nodes, a restart during a break-glass session would disconnect the very
+  # responder who is using it.
+  ansible.builtin.systemd:
+    name: sshd
+    state: reloaded
+  failed_when: false
+
+- name: Restart auditd
+  # auditd must be managed with `service auditd restart` rather than systemctl:
+  # systemd refuses to stop auditd directly by design, and once the rules are
+  # made immutable (-e 2) new rules only take effect after a reboot. This
+  # handler therefore succeeds on a best-effort basis and the play reports the
+  # live state in its verification step rather than assuming success.
+  ansible.builtin.command:
+    cmd: /usr/sbin/service auditd restart
+  register: security_auditd_restart
+  changed_when: security_auditd_restart.rc == 0
+  failed_when: false
+
+- name: Restart chronyd
+  ansible.builtin.systemd:
+    name: chronyd
+    state: restarted
+    enabled: true
+
+- name: Reload sysctl settings
+  ansible.builtin.command:
+    cmd: sysctl --system
+  changed_when: true

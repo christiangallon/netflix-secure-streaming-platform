@@ -1,0 +1,429 @@
+---
+# ===========================================================================
+# roles/security -- host hardening for streaming origin nodes
+# ===========================================================================
+# Scope: the host itself. Network-level controls (security groups, NACLs, WAF,
+# GuardDuty) live in Terraform; this role hardens what remains once a packet
+# has legitimately arrived, and reduces what an attacker can do with a shell.
+#
+# The design assumption is that these nodes are immutable and stateless: they
+# are replaced by instance refresh rather than repaired. That is why the
+# emphasis is on *reducing capability and preserving evidence* rather than on
+# recoverability.
+
+- name: Remove packages with no place on a streaming origin
+  # Cleartext-protocol clients and legacy inetd services. Nothing here is used;
+  # everything here has been used by an attacker on somebody's fleet.
+  ansible.builtin.dnf:
+    name: "{{ security_remove_packages }}"
+    state: absent
+  tags: [packages, cis]
+
+- name: Install security tooling
+  ansible.builtin.dnf:
+    name:
+      - audit
+      - aide
+      - chrony
+      - libselinux-utils
+      - policycoreutils
+    state: present
+  tags: [packages]
+
+# ---------------------------------------------------------------------------
+# SSH
+# ---------------------------------------------------------------------------
+
+- name: Ensure the sshusers group exists
+  # AllowGroups references it, and sshd refuses to start with an unknown group.
+  ansible.builtin.group:
+    name: "{{ security_ssh_allow_groups }}"
+    state: present
+    system: true
+  when: security_harden_sshd
+  tags: [ssh, cis]
+
+- name: Deploy hardened sshd configuration
+  ansible.builtin.template:
+    src: sshd_config.j2
+    dest: /etc/ssh/sshd_config
+    owner: root
+    group: root
+    mode: "0600"
+    # Validate before install: an sshd_config that fails to parse would leave
+    # a node with no daemon at all if the service were ever needed.
+    validate: /usr/sbin/sshd -t -f %s
+    backup: true
+  when: security_harden_sshd
+  notify: Reload sshd
+  tags: [ssh, cis]
+
+- name: Locate SSH host key files
+  ansible.builtin.find:
+    paths: /etc/ssh
+    patterns: "ssh_host_*_key,ssh_host_*_key.pub"
+    use_regex: false
+  register: security_ssh_host_keys
+  when: security_harden_sshd
+  changed_when: false
+  tags: [ssh, cis]
+
+- name: Enforce SSH host key permissions
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: root
+    group: root
+    mode: "{{ '0644' if item.path.endswith('.pub') else '0600' }}"
+  loop: "{{ security_ssh_host_keys.files | default([]) }}"
+  loop_control:
+    label: "{{ item.path }}"
+  when: security_harden_sshd
+  tags: [ssh, cis]
+
+- name: Disable the sshd service entirely
+  # The strongest possible SSH hardening is a daemon that is not running.
+  # Access is Session Manager only; this is enforced in three independent
+  # places (no security-group rule, no key pair on the launch template, no
+  # running daemon) so that removing any one of them is not sufficient to
+  # open a shell.
+  ansible.builtin.systemd:
+    name: sshd
+    enabled: false
+    state: stopped
+  when: security_disable_sshd_service
+  failed_when: false
+  tags: [ssh, hardening]
+
+# ---------------------------------------------------------------------------
+# Kernel parameters
+# ---------------------------------------------------------------------------
+
+- name: Apply kernel hardening and streaming network tuning
+  # Two categories in one file on purpose -- they conflict if managed
+  # separately. For example, SYN-flood resistance (tcp_syncookies plus a large
+  # syn_backlog) and high-concurrency delivery (large somaxconn, wide port
+  # range) have to be reasoned about together, and a security baseline that
+  # silently caps somaxconn at 128 would throttle the fleet during exactly the
+  # traffic surge it is meant to survive.
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    state: present
+    sysctl_file: /etc/sysctl.d/99-streaming-hardening.conf
+    reload: true
+  loop: "{{ security_sysctl_settings | dict2items }}"
+  loop_control:
+    label: "{{ item.key }} = {{ item.value }}"
+  vars:
+    security_sysctl_settings:
+      # --- Anti-spoofing and routing ---
+      net.ipv4.conf.all.rp_filter: 1
+      net.ipv4.conf.default.rp_filter: 1
+      net.ipv4.conf.all.accept_source_route: 0
+      net.ipv4.conf.default.accept_source_route: 0
+      net.ipv4.conf.all.accept_redirects: 0
+      net.ipv4.conf.default.accept_redirects: 0
+      net.ipv4.conf.all.secure_redirects: 0
+      net.ipv4.conf.all.send_redirects: 0
+      net.ipv4.conf.default.send_redirects: 0
+      net.ipv4.conf.all.log_martians: 1
+      net.ipv4.ip_forward: 0
+      # --- ICMP ---
+      net.ipv4.icmp_echo_ignore_broadcasts: 1
+      net.ipv4.icmp_ignore_bogus_error_responses: 1
+      # --- SYN flood mitigation ---
+      # syncookies plus a deep backlog is what lets the origin survive a SYN
+      # flood without dropping legitimate handshakes.
+      net.ipv4.tcp_syncookies: 1
+      net.ipv4.tcp_max_syn_backlog: 8192
+      net.ipv4.tcp_synack_retries: 2
+      # --- High-concurrency streaming delivery ---
+      net.core.somaxconn: 65535
+      net.core.netdev_max_backlog: 32768
+      net.ipv4.tcp_max_tw_buckets: 2000000
+      net.ipv4.tcp_tw_reuse: 1
+      net.ipv4.tcp_fin_timeout: 15
+      net.ipv4.ip_local_port_range: "1024 65535"
+      # 128 MiB socket buffers: a segment is measured in megabytes, and a
+      # small write buffer forces the worker to block mid-transfer.
+      net.core.rmem_max: 134217728
+      net.core.wmem_max: 134217728
+      net.ipv4.tcp_rmem: "4096 87380 134217728"
+      net.ipv4.tcp_wmem: "4096 65536 134217728"
+      net.ipv4.tcp_slow_start_after_idle: 0
+      net.ipv4.tcp_mtu_probing: 1
+      net.ipv4.tcp_congestion_control: bbr
+      # --- Connection tracking ---
+      net.netfilter.nf_conntrack_max: 1048576
+      # --- Memory and process hardening ---
+      kernel.randomize_va_space: 2
+      # Core dumps of a media process can contain decrypted content and
+      # credentials, and they fill the root volume during an incident.
+      fs.suid_dumpable: 0
+      kernel.dmesg_restrict: 1
+      kernel.kptr_restrict: 2
+      # Block unprivileged BPF and ptrace-across-processes: both are standard
+      # rungs on the local privilege-escalation ladder.
+      kernel.unprivileged_bpf_disabled: 1
+      kernel.yama.ptrace_scope: 1
+      net.core.bpf_jit_harden: 2
+      # File descriptors: 16k connections per worker needs headroom.
+      fs.file-max: 2097152
+  failed_when: false # nf_conntrack/bbr may be unavailable on a minimal kernel
+  when: security_sysctl_hardening
+  tags: [sysctl, cis, hardening]
+
+- name: Blacklist unused kernel modules
+  ansible.builtin.copy:
+    dest: /etc/modprobe.d/99-hardening.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ ansible_managed }}
+      # Filesystems and network protocols with no use on a streaming origin.
+      # `install ... /bin/false` blocks the module even when something tries to
+      # autoload it, which a plain `blacklist` line does not.
+      {% for module in security_blacklisted_modules %}
+      install {{ module }} /bin/false
+      blacklist {{ module }}
+      {% endfor %}
+  tags: [kernel, cis, hardening]
+
+- name: Raise the open-file limits for the streaming service
+  # nginx worker_rlimit_nofile is meaningless if the systemd unit and PAM caps
+  # are lower. This is an availability control: hitting the fd ceiling during a
+  # surge looks exactly like an application failure.
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/99-streaming.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # {{ ansible_managed }}
+      *        soft  nofile  65535
+      *        hard  nofile  65535
+      nginx    soft  nofile  65535
+      nginx    hard  nofile  65535
+      root     soft  nofile  65535
+      root     hard  nofile  65535
+      # Core dumps disabled -- see fs.suid_dumpable above.
+      *        hard  core    0
+  tags: [limits, hardening]
+
+# ---------------------------------------------------------------------------
+# auditd
+# ---------------------------------------------------------------------------
+
+- name: Configure auditd daemon behaviour
+  ansible.builtin.lineinfile:
+    path: /etc/audit/auditd.conf
+    regexp: "^{{ item.key }}\\s*="
+    line: "{{ item.key }} = {{ item.value }}"
+    owner: root
+    group: root
+    mode: "0640"
+  loop:
+    - { key: "max_log_file", value: "{{ security_auditd_max_log_file }}" }
+    - { key: "max_log_file_action", value: "{{ security_auditd_max_log_file_action }}" }
+    - { key: "space_left_action", value: "{{ security_auditd_space_left_action }}" }
+    - { key: "admin_space_left_action", value: "{{ security_auditd_admin_space_left_action }}" }
+    - { key: "num_logs", value: "5" }
+  loop_control:
+    label: "{{ item.key }}"
+  when: security_configure_auditd
+  notify: Restart auditd
+  tags: [audit, cis]
+
+- name: Deploy audit rules
+  # These rules are chosen to answer the questions an incident actually asks:
+  # what did the attacker run, what credentials did they read, what did they
+  # change, and did they try to cover their tracks. Auditing everything
+  # produces a log nobody can query and a measurable performance cost.
+  ansible.builtin.copy:
+    dest: /etc/audit/rules.d/99-streaming.rules
+    owner: root
+    group: root
+    mode: "0600"
+    content: |
+      ## {{ ansible_managed }}
+      -D
+      -b {{ security_audit_backlog_limit }}
+      --backlog_wait_time 60000
+      -f 1
+
+      ## Identity and credential files
+      -w /etc/passwd -p wa -k identity
+      -w /etc/shadow -p wa -k identity
+      -w /etc/group -p wa -k identity
+      -w /etc/gshadow -p wa -k identity
+      -w /etc/sudoers -p wa -k privilege
+      -w /etc/sudoers.d/ -p wa -k privilege
+
+      ## Privilege escalation
+      -a always,exit -F arch=b64 -S execve -C uid!=euid -F euid=0 -k privilege_escalation
+      -a always,exit -F arch=b64 -S setuid,setgid,setreuid,setregid -F auid>=1000 -F auid!=4294967295 -k privilege_escalation
+
+      ## Cloud credential theft -- the highest-value target on the host
+      -w /root/.aws/ -p rwa -k aws_credentials
+      -w /home/ -p wa -k home_writes
+
+      ## Service and content integrity
+      -w /etc/nginx/ -p wa -k nginx_config
+      -w /etc/nginx/tls/ -p rwa -k tls_material
+      -w /etc/systemd/system/ -p wa -k systemd_units
+      -w /etc/cron.d/ -p wa -k persistence
+      -w /etc/crontab -p wa -k persistence
+      -w /var/spool/cron/ -p wa -k persistence
+
+      ## Kernel module loading -- rootkit installation
+      -a always,exit -F arch=b64 -S init_module,finit_module,delete_module -k module_load
+      -w /sbin/insmod -p x -k module_load
+      -w /sbin/modprobe -p x -k module_load
+
+      ## Log tampering
+      -w /var/log/audit/ -p wa -k audit_tampering
+      -w /var/log/nginx/ -p wa -k log_tampering
+      -w /etc/audit/ -p wa -k audit_config
+
+      ## Outbound connection attempts from the service account
+      -a always,exit -F arch=b64 -S connect -F a2=16 -F auid>=1000 -F auid!=4294967295 -k outbound_connect
+
+      ## Make the rules immutable. Nothing after this point can change them
+      ## without a reboot -- which is itself a visible, alarmable event.
+      -e 2
+  when: security_configure_auditd
+  notify: Restart auditd
+  tags: [audit, cis]
+
+- name: Ensure auditd is enabled and running
+  ansible.builtin.systemd:
+    name: auditd
+    enabled: true
+    state: started
+  # auditd must be signalled, not restarted, once rules are immutable (-e 2);
+  # the handler accounts for this.
+  when: security_configure_auditd
+  tags: [audit]
+
+# ---------------------------------------------------------------------------
+# Filesystem permissions
+# ---------------------------------------------------------------------------
+
+- name: Enforce permissions on sensitive files
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    owner: root
+    group: "{{ item.group | default('root') }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/passwd, mode: "0644" }
+    - { path: /etc/group, mode: "0644" }
+    - { path: /etc/shadow, mode: "0000" }
+    - { path: /etc/gshadow, mode: "0000" }
+    - { path: /etc/crontab, mode: "0600" }
+    - { path: /etc/cron.d, mode: "0700" }
+    - { path: /boot/grub2/grub.cfg, mode: "0600" }
+  failed_when: false # grub.cfg is absent on some AL2023 images
+  when: security_enforce_file_permissions
+  tags: [permissions, cis]
+
+- name: Set a restrictive default umask
+  # 027: group-read, no world access. The default 022 makes every file a
+  # service writes world-readable, including anything it caches from the
+  # content bucket.
+  ansible.builtin.lineinfile:
+    path: /etc/profile.d/99-umask.sh
+    line: "umask {{ security_umask }}"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+  tags: [permissions, cis]
+
+- name: Restrict cron to root
+  ansible.builtin.copy:
+    dest: /etc/cron.allow
+    content: "root\n"
+    owner: root
+    group: root
+    mode: "0600"
+  tags: [cron, cis]
+
+- name: Remove at/cron deny lists so the allow list is authoritative
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/cron.deny
+    - /etc/at.deny
+  tags: [cron, cis]
+
+# ---------------------------------------------------------------------------
+# Login banners and time
+# ---------------------------------------------------------------------------
+
+- name: Install login banners
+  ansible.builtin.copy:
+    dest: "{{ item }}"
+    content: "{{ security_login_banner }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - /etc/issue
+    - /etc/issue.net
+    - /etc/motd
+  tags: [banner, cis]
+
+- name: Point chrony at the Amazon Time Sync Service
+  # Link-local, so time sync never leaves the VPC and never depends on the NAT
+  # gateway. Accurate time is a prerequisite for correlating any two logs.
+  ansible.builtin.lineinfile:
+    path: /etc/chrony.conf
+    regexp: "^server "
+    line: "server {{ security_ntp_server }} prefer iburst minpoll 4 maxpoll 4"
+  notify: Restart chronyd
+  tags: [time, cis]
+
+# ---------------------------------------------------------------------------
+# Verification
+# ---------------------------------------------------------------------------
+
+- name: Collect hardening evidence
+  ansible.builtin.command:
+    cmd: "{{ item.cmd }}"
+  loop:
+    - { name: sshd_running, cmd: "systemctl is-active sshd" }
+    - { name: auditd_running, cmd: "systemctl is-active auditd" }
+    - { name: syncookies, cmd: "sysctl -n net.ipv4.tcp_syncookies" }
+    - { name: aslr, cmd: "sysctl -n kernel.randomize_va_space" }
+    - { name: ptrace_scope, cmd: "sysctl -n kernel.yama.ptrace_scope" }
+  loop_control:
+    label: "{{ item.name }}"
+  register: security_evidence
+  changed_when: false
+  failed_when: false
+  tags: [verify]
+
+- name: Report hardening evidence
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.item.name }} = {{ (item.stdout | default('n/a')) | trim }}
+  loop: "{{ security_evidence.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  tags: [verify]
+
+- name: Assert the security posture is what we claimed
+  # A hardening role that reports "changed" but leaves sshd running has not
+  # hardened anything. Fail the play rather than let the node join the fleet.
+  ansible.builtin.assert:
+    that:
+      - (security_evidence.results | selectattr('item.name', 'equalto', 'sshd_running') | first).stdout is not match('^active')
+      - (security_evidence.results | selectattr('item.name', 'equalto', 'syncookies') | first).stdout | trim == '1'
+      - (security_evidence.results | selectattr('item.name', 'equalto', 'aslr') | first).stdout | trim == '2'
+    fail_msg: "Hardening verification failed -- do not place this node in service."
+    success_msg: "Hardening verified: sshd stopped, SYN cookies on, full ASLR."
+  when: security_evidence.results is defined and security_disable_sshd_service
+  tags: [verify]

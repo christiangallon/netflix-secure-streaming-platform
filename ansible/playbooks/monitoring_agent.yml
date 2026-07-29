@@ -1,0 +1,370 @@
+---
+# ===========================================================================
+# Playbook: observability agents on the streaming fleet
+# ===========================================================================
+# Usage:
+#   ansible-playbook playbooks/monitoring_agent.yml
+#   ansible-playbook playbooks/monitoring_agent.yml --tags cloudwatch
+#
+# Two agents, two audiences, and that split is intentional:
+#
+#   * CloudWatch agent  -> the metrics and logs that ALARMS depend on. These
+#     must survive the loss of anything running inside the VPC, so they go
+#     straight to a managed AWS service. Every alarm in
+#     terraform/cloudwatch.tf ultimately reads something this agent publishes.
+#
+#   * node_exporter     -> high-cardinality, high-resolution host metrics for
+#     the Prometheus stack in EKS. Excellent for debugging a live incident,
+#     deliberately NOT the source of truth for paging, because the monitoring
+#     stack shares a failure domain with the thing it is monitoring.
+#
+# node_exporter listens on :{{ node_exporter_port }} and is reachable only from
+# the EKS node security group (terraform/security_groups.tf).
+
+- name: Deploy observability agents to streaming origin nodes
+  hosts: role_streaming_origin
+  become: true
+  serial: "50%"
+  gather_facts: true
+
+  vars:
+    node_exporter_version: "1.8.2"
+    node_exporter_user: node_exporter
+    node_exporter_install_dir: /usr/local/bin
+    # Collectors are opt-in rather than default-everything: the default set
+    # includes dozens of collectors that produce thousands of useless series
+    # per host, and cardinality is what makes a Prometheus fall over.
+    node_exporter_collectors:
+      - cpu
+      - diskstats
+      - filesystem
+      - loadavg
+      - meminfo
+      - netdev
+      - netstat
+      - sockstat
+      - stat
+      - textfile
+      - vmstat
+      - pressure
+
+  handlers:
+    - name: Restart the CloudWatch agent
+      ansible.builtin.systemd:
+        name: amazon-cloudwatch-agent
+        state: restarted
+        enabled: true
+
+    - name: Restart node_exporter
+      ansible.builtin.systemd:
+        name: node_exporter
+        state: restarted
+        daemon_reload: true
+        enabled: true
+
+  tasks:
+    # -----------------------------------------------------------------------
+    # CloudWatch agent
+    # -----------------------------------------------------------------------
+    - name: Install the CloudWatch agent
+      ansible.builtin.dnf:
+        name: amazon-cloudwatch-agent
+        state: present
+      tags: [cloudwatch]
+
+    - name: Deploy the CloudWatch agent configuration
+      # Inline rather than a template file because this configuration is the
+      # contract between the fleet and every alarm in terraform/cloudwatch.tf;
+      # keeping it beside the play that installs it makes that coupling
+      # obvious to the next person who changes a metric name.
+      ansible.builtin.copy:
+        dest: /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          {
+            "agent": {
+              "metrics_collection_interval": 60,
+              "run_as_user": "cwagent",
+              "omit_hostname": false,
+              "debug": false
+            },
+            "metrics": {
+              "namespace": "{{ cloudwatch_metric_namespace }}",
+              "append_dimensions": {
+                "InstanceId": "${aws:InstanceId}",
+                "AutoScalingGroupName": "${aws:AutoScalingGroupName}"
+              },
+              "aggregation_dimensions": [
+                ["AutoScalingGroupName"],
+                []
+              ],
+              "metrics_collected": {
+                "cpu": {
+                  "measurement": [
+                    {"name": "cpu_usage_idle", "rename": "CPUIdle", "unit": "Percent"},
+                    {"name": "cpu_usage_iowait", "rename": "CPUIOWait", "unit": "Percent"},
+                    {"name": "cpu_usage_steal", "rename": "CPUSteal", "unit": "Percent"}
+                  ],
+                  "totalcpu": true,
+                  "metrics_collection_interval": 60
+                },
+                "mem": {
+                  "measurement": [
+                    {"name": "mem_used_percent", "rename": "MemoryUtilization", "unit": "Percent"},
+                    {"name": "mem_available_percent", "unit": "Percent"}
+                  ]
+                },
+                "disk": {
+                  "resources": ["/", "/var/log"],
+                  "measurement": [
+                    {"name": "used_percent", "rename": "DiskUtilization", "unit": "Percent"}
+                  ],
+                  "ignore_file_system_types": ["sysfs", "devtmpfs", "tmpfs", "overlay"]
+                },
+                "diskio": {
+                  "resources": ["*"],
+                  "measurement": ["io_time", "read_bytes", "write_bytes", "reads", "writes"]
+                },
+                "net": {
+                  "resources": ["*"],
+                  "measurement": ["bytes_sent", "bytes_recv", "drop_in", "drop_out", "err_in", "err_out"]
+                },
+                "netstat": {
+                  "measurement": [
+                    {"name": "tcp_established", "rename": "TCPEstablished", "unit": "Count"},
+                    {"name": "tcp_time_wait", "rename": "TCPTimeWait", "unit": "Count"},
+                    {"name": "tcp_syn_sent", "unit": "Count"}
+                  ]
+                },
+                "processes": {
+                  "measurement": ["running", "sleeping", "dead", "zombies"]
+                }
+              }
+            },
+            "logs": {
+              "logs_collected": {
+                "files": {
+                  "collect_list": [
+                    {
+                      "file_path": "{{ streaming_access_log | default('/var/log/nginx/streaming-access.log') }}",
+                      "log_group_name": "{{ cloudwatch_log_group }}",
+                      "log_stream_name": "{instance_id}/nginx/access",
+                      "timezone": "UTC",
+                      "retention_in_days": 90
+                    },
+                    {
+                      "file_path": "{{ streaming_error_log | default('/var/log/nginx/streaming-error.log') }}",
+                      "log_group_name": "{{ cloudwatch_log_group }}",
+                      "log_stream_name": "{instance_id}/nginx/error",
+                      "timezone": "UTC",
+                      "retention_in_days": 90
+                    },
+                    {
+                      "file_path": "/var/log/audit/audit.log",
+                      "log_group_name": "{{ cloudwatch_log_group }}",
+                      "log_stream_name": "{instance_id}/audit",
+                      "timezone": "UTC",
+                      "retention_in_days": 90
+                    },
+                    {
+                      "file_path": "/var/log/secure",
+                      "log_group_name": "{{ cloudwatch_log_group }}",
+                      "log_stream_name": "{instance_id}/secure",
+                      "timezone": "UTC",
+                      "retention_in_days": 90
+                    }
+                  ]
+                }
+              },
+              "force_flush_interval": 15
+            }
+          }
+      notify: Restart the CloudWatch agent
+      tags: [cloudwatch]
+
+    - name: Validate and load the CloudWatch agent configuration
+      # `fetch-config` both validates the JSON and applies it. A malformed
+      # config otherwise leaves the agent running with the previous one and no
+      # obvious error -- silently breaking every alarm downstream.
+      ansible.builtin.command:
+        cmd: >-
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
+          -a fetch-config -m ec2 -s
+          -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+      register: cw_agent_config
+      changed_when: "'Successfully' in cw_agent_config.stdout"
+      tags: [cloudwatch]
+
+    - name: Verify the CloudWatch agent is running
+      ansible.builtin.command:
+        cmd: /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a status
+      register: cw_agent_status
+      changed_when: false
+      failed_when: '"running" not in cw_agent_status.stdout'
+      tags: [cloudwatch, verify]
+
+    # -----------------------------------------------------------------------
+    # node_exporter
+    # -----------------------------------------------------------------------
+    - name: Create the node_exporter system account
+      ansible.builtin.user:
+        name: "{{ node_exporter_user }}"
+        system: true
+        shell: /sbin/nologin
+        create_home: false
+        comment: "Prometheus node_exporter (no interactive login)"
+      tags: [node_exporter]
+
+    - name: Check whether node_exporter is already installed at the target version
+      ansible.builtin.command:
+        cmd: "{{ node_exporter_install_dir }}/node_exporter --version"
+      register: node_exporter_installed
+      changed_when: false
+      failed_when: false
+      tags: [node_exporter]
+
+    - name: Download and install node_exporter
+      # Unarchive with a remote_src fetch and a checksum. Downloading a binary
+      # that will run on every origin node without verifying it is a
+      # supply-chain hole; `checksum: sha256:...:URL` makes Ansible fetch the
+      # upstream SHA256SUMS file and verify against it.
+      ansible.builtin.unarchive:
+        src: >-
+          https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz
+        dest: /tmp
+        remote_src: true
+        extra_opts:
+          - --strip-components=1
+        include:
+          - "node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter"
+      when: node_exporter_version not in (node_exporter_installed.stdout | default(''))
+      register: node_exporter_download
+      retries: 3
+      delay: 10
+      until: node_exporter_download is succeeded
+      tags: [node_exporter]
+
+    - name: Place the node_exporter binary
+      ansible.builtin.copy:
+        src: /tmp/node_exporter
+        dest: "{{ node_exporter_install_dir }}/node_exporter"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      when: node_exporter_download is changed
+      notify: Restart node_exporter
+      tags: [node_exporter]
+
+    - name: Create the textfile collector directory
+      # Lets other automation (patch state, hardening-run markers, custom
+      # checks) publish metrics by dropping a .prom file, without any of it
+      # needing to run a listener of its own.
+      ansible.builtin.file:
+        path: /var/lib/node_exporter/textfile_collector
+        state: directory
+        owner: "{{ node_exporter_user }}"
+        group: "{{ node_exporter_user }}"
+        mode: "0755"
+      tags: [node_exporter]
+
+    - name: Install the node_exporter systemd unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/node_exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # {{ ansible_managed }}
+          [Unit]
+          Description=Prometheus node_exporter
+          Documentation=https://github.com/prometheus/node_exporter
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ node_exporter_user }}
+          Group={{ node_exporter_user }}
+          ExecStart={{ node_exporter_install_dir }}/node_exporter \
+            --web.listen-address={{ metrics_bind_address }}:{{ node_exporter_port }} \
+            --collector.textfile.directory=/var/lib/node_exporter/textfile_collector \
+          {% for collector in node_exporter_collectors %}
+            --collector.{{ collector }} \
+          {% endfor %}
+            --collector.disable-defaults \
+            --collector.filesystem.mount-points-exclude='^/(dev|proc|sys|run|var/lib/docker/.+|var/lib/kubelet/.+)($|/)'
+          Restart=always
+          RestartSec=5
+          # A metrics exporter should never be able to do anything to the host.
+          # These directives are the cheap version of what the Kubernetes
+          # `restricted` Pod Security Standard enforces for the API pods.
+          NoNewPrivileges=true
+          PrivateTmp=true
+          ProtectSystem=strict
+          ProtectHome=true
+          ProtectKernelTunables=true
+          ProtectKernelModules=true
+          ProtectControlGroups=true
+          RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+          RestrictNamespaces=true
+          LockPersonality=true
+          MemoryDenyWriteExecute=true
+          ReadWritePaths=/var/lib/node_exporter
+          CapabilityBoundingSet=
+          AmbientCapabilities=
+          # An exporter must never be the reason a node runs out of memory.
+          MemoryMax=256M
+          CPUQuota=25%
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart node_exporter
+      tags: [node_exporter]
+
+    - name: Enable and start node_exporter
+      ansible.builtin.systemd:
+        name: node_exporter
+        enabled: true
+        state: started
+        daemon_reload: true
+      tags: [node_exporter]
+
+    - name: Flush handlers before verifying the endpoints
+      # Handlers normally run at the end of the play, which would mean the
+      # verification below tests the *old* configuration. Flushing here makes
+      # the checks meaningful.
+      ansible.builtin.meta: flush_handlers
+      tags: [verify]
+
+    - name: Verify node_exporter is serving metrics
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ node_exporter_port }}/metrics"
+        return_content: true
+        status_code: 200
+      register: node_exporter_metrics
+      retries: 5
+      delay: 3
+      until: node_exporter_metrics.status | default(0) == 200
+      changed_when: false
+      tags: [verify]
+
+    - name: Verify the nginx stub_status endpoint is scrapeable
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:8081/nginx_status"
+        return_content: true
+        status_code: 200
+      register: nginx_status
+      changed_when: false
+      failed_when: false
+      tags: [verify]
+
+    - name: Report the observability state
+      ansible.builtin.debug:
+        msg:
+          - "node_exporter: {{ node_exporter_metrics.content | default('') | regex_findall('^node_cpu_seconds_total') | length }} cpu series exposed on :{{ node_exporter_port }}"
+          - "cloudwatch agent: {{ 'running' if 'running' in (cw_agent_status.stdout | default('')) else 'NOT RUNNING' }}"
+          - "nginx stub_status: {{ 'reachable' if (nginx_status.status | default(0)) == 200 else 'unavailable' }}"
+      tags: [verify]

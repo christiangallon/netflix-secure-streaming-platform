@@ -1,0 +1,86 @@
+---
+# ---------------------------------------------------------------------------
+# HorizontalPodAutoscaler — traffic surge protection
+#
+# Scaling behaviour is intentionally asymmetric, which is the whole point of
+# this manifest:
+#
+#   scaleUp   — no stabilisation window, and the policy allows either +100% or
+#               +4 pods every 15s (whichever is larger). A launch-night surge
+#               doubles traffic in under a minute; a conservative scale-up
+#               window would leave subscribers rebuffering.
+#
+#   scaleDown — 5-minute stabilisation window and a maximum of 10% removed per
+#               minute. Scaling down aggressively after a spike causes a
+#               thundering-herd re-scale when the next wave arrives, and each
+#               terminated pod drops in-flight segment requests.
+#
+# Requires metrics-server:
+#   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+# ---------------------------------------------------------------------------
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: streaming-api
+  namespace: streaming
+  labels:
+    app.kubernetes.io/name: streaming-api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: streaming-api
+
+  minReplicas: 3
+  maxReplicas: 40
+
+  metrics:
+    # CPU at 60%: leaves ~40% headroom to absorb a surge while the HPA reacts.
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60
+
+    # Memory is a secondary signal — protects against a manifest-cache leak.
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+
+    # Requests per second per pod. This is the leading indicator: request rate
+    # rises 60-90s before CPU does on a segment-serving workload.
+    # Requires prometheus-adapter exposing this custom metric.
+    - type: Pods
+      pods:
+        metric:
+          name: http_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "500"
+
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 4
+          periodSeconds: 15
+
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      selectPolicy: Min
+      policies:
+        - type: Percent
+          value: 10
+          periodSeconds: 60
+        - type: Pods
+          value: 2
+          periodSeconds: 60

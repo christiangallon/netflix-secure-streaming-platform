@@ -1,0 +1,87 @@
+---
+# ===========================================================================
+# roles/security -- default variables
+# ===========================================================================
+# CIS Amazon Linux 2023 Benchmark alignment, scoped to what actually applies
+# to an immutable, SSM-managed streaming origin. Controls that assume an
+# interactive multi-user server (password ageing for human accounts, GDM
+# hardening, cramfs) are either irrelevant here or handled by the fact that no
+# human ever logs in -- claiming them would be theatre.
+
+# --- SSH --------------------------------------------------------------------
+# sshd is configured, hardened, and then left *disabled*. There is no inbound
+# port 22 rule in any security group (terraform/security_groups.tf), so this is
+# belt-and-braces: if someone temporarily widens a security group during an
+# incident, the daemon they reach is already locked down.
+security_harden_sshd: true
+security_disable_sshd_service: true
+security_ssh_port: 22
+security_ssh_allow_groups: "sshusers"
+security_ssh_client_alive_interval: 300
+security_ssh_client_alive_count_max: 0
+security_ssh_login_grace_time: 30
+security_ssh_max_auth_tries: 3
+security_ssh_max_sessions: 4
+
+# --- Kernel -----------------------------------------------------------------
+security_sysctl_hardening: true
+
+# --- Kernel modules ---------------------------------------------------------
+# Filesystems and protocols a streaming origin has no use for. Every loaded
+# module is attack surface; these are the ones with a history of local
+# privilege-escalation CVEs and zero legitimate use here.
+security_blacklisted_modules:
+  - cramfs
+  - freevxfs
+  - jffs2
+  - hfs
+  - hfsplus
+  - squashfs
+  - udf
+  - usb-storage
+  - dccp
+  - sctp
+  - rds
+  - tipc
+
+# --- auditd -----------------------------------------------------------------
+security_configure_auditd: true
+# 8192 not the default 320: a busy origin generates syscall events fast, and a
+# lost audit event during an incident is a hole in the timeline.
+security_audit_backlog_limit: 8192
+# rotate, not halt. On a fleet node, halting the system when the audit log
+# fills converts a logging problem into an availability incident; the fleet is
+# stateless and CloudWatch has the shipped copy.
+security_auditd_max_log_file: 64
+security_auditd_max_log_file_action: rotate
+security_auditd_space_left_action: syslog
+security_auditd_admin_space_left_action: suspend
+
+# --- Filesystem permissions -------------------------------------------------
+security_enforce_file_permissions: true
+security_umask: "027"
+
+# --- Login / session -------------------------------------------------------
+security_password_min_len: 14
+security_password_max_days: 90
+security_login_banner: |
+  ***************************************************************************
+  This system is the property of {{ project_name | default('the platform') }}.
+  Authorised access only. All activity is logged to CloudWatch and CloudTrail
+  and is reviewed. Disconnect immediately if you are not an authorised user.
+  ***************************************************************************
+
+# --- Time -------------------------------------------------------------------
+# Correlating a GuardDuty finding with an nginx access log line requires the
+# two clocks to agree. The Amazon Time Sync Service is reachable over the
+# link-local address without leaving the VPC.
+security_ntp_server: "169.254.169.123"
+
+# --- Services to remove -----------------------------------------------------
+security_remove_packages:
+  - telnet
+  - rsh
+  - ypbind
+  - tftp
+  - vsftpd
+  - xinetd

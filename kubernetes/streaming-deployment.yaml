@@ -1,0 +1,285 @@
+---
+# ---------------------------------------------------------------------------
+# streaming-api Deployment
+#
+# Security posture (satisfies the `restricted` Pod Security Standard):
+#   * runAsNonRoot, no privilege escalation, all capabilities dropped
+#   * read-only root filesystem with explicit emptyDir mounts for scratch
+#   * seccomp RuntimeDefault
+#   * IRSA credentials only — no AWS keys in the pod, IMDS unreachable
+#
+# Resilience posture:
+#   * topologySpreadConstraints force even distribution across AZs
+#   * startup / liveness / readiness probes separated so a slow cold start does
+#     not cause a restart loop
+#   * preStop sleep + terminationGracePeriodSeconds drain in-flight segment
+#     requests before the pod dies
+# ---------------------------------------------------------------------------
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: streaming-api
+  namespace: streaming
+  labels:
+    app.kubernetes.io/name: streaming-api
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: netflix-secure-streaming-platform
+  annotations:
+    kubernetes.io/change-cause: "Initial deployment of the secure streaming API"
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  # Never drop below full capacity during a rollout; add one pod at a time.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: streaming-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: streaming-api
+        app.kubernetes.io/component: api
+        tier: streaming
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: streaming-api
+      # Required for the IRSA web-identity token projection.
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 60
+      # Streaming pods must not be evicted ahead of batch workloads.
+      priorityClassName: system-cluster-critical
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+
+      # Spread across AZs first, then across nodes. ScheduleAnyway on the node
+      # constraint keeps the surge path unblocked when nodes are saturated.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: streaming-api
+        - maxSkew: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: streaming-api
+
+      containers:
+        - name: streaming-api
+          # Pinned by digest in production. Replace with your ECR image:
+          #   <account>.dkr.ecr.<region>.amazonaws.com/streaming-api@sha256:...
+          image: public.ecr.aws/nginx/nginx:1.27-alpine
+          imagePullPolicy: IfNotPresent
+
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: AWS_REGION
+              value: us-east-1
+            # Force the regional STS endpoint — the global endpoint is a
+            # single point of failure and is not reachable from a private VPC
+            # without an extra endpoint.
+            - name: AWS_STS_REGIONAL_ENDPOINTS
+              value: regional
+
+          envFrom:
+            - configMapRef:
+                name: streaming-api-config
+
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              # No CPU limit on purpose: CFS throttling on a latency-sensitive
+              # streaming path causes tail-latency spikes far worse than the
+              # noisy-neighbour risk. Memory IS limited to prevent OOM cascade.
+              memory: 1Gi
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+
+          # Cold start can take up to 60s (config fetch + cache warm). The
+          # startup probe covers that window so the liveness probe can stay
+          # aggressive afterwards.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+            timeoutSeconds: 3
+
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          # Readiness checks a deeper dependency path (Aurora + S3 manifests)
+          # so a pod with a broken backend stops receiving traffic without
+          # being restarted.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 2
+            successThreshold: 1
+
+          lifecycle:
+            preStop:
+              exec:
+                # Give the ALB/kube-proxy time to deregister this endpoint
+                # before the process starts refusing connections.
+                command: ["/bin/sh", "-c", "sleep 15"]
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+            - name: run
+              mountPath: /var/run
+            - name: nginx-config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: cache
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: nginx-config
+          configMap:
+            name: streaming-api-nginx
+
+      # Prefer worker nodes labelled for streaming workloads.
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: workload
+                    operator: In
+                    values: ["streaming"]
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: streaming-api-config
+  namespace: streaming
+data:
+  LOG_LEVEL: "info"
+  # Reader endpoint: entitlement lookups are read-only on the hot path.
+  # Populate from `terraform output aurora_reader_endpoint`.
+  AURORA_READER_HOST: "netflix-stream-prod-aurora.cluster-ro-REPLACE.us-east-1.rds.amazonaws.com"
+  AURORA_DATABASE: "subscribers"
+  # Populate from `terraform output content_bucket`.
+  CONTENT_BUCKET: "netflix-stream-prod-content-REPLACE"
+  MANIFEST_PREFIX: "manifests/"
+  SEGMENT_CACHE_TTL_SECONDS: "300"
+  MAX_CONCURRENT_STREAMS_PER_SUBSCRIBER: "4"
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: streaming-api-nginx
+  namespace: streaming
+data:
+  default.conf: |
+    # Minimal manifest/segment proxy. Listens on an unprivileged port so the
+    # container can run as UID 10001 with no NET_BIND_SERVICE capability.
+    server {
+        listen 8080;
+        server_tokens off;
+
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+
+        location = /healthz {
+            access_log off;
+            return 200 "ok\n";
+        }
+
+        # Deeper check: a real implementation validates Aurora + S3 reachability.
+        location = /readyz {
+            access_log off;
+            return 200 "ready\n";
+        }
+
+        location / {
+            root  /usr/share/nginx/html;
+            index index.html;
+        }
+    }
+
+    # Metrics on a separate port so it can be excluded from the public Service
+    # and reached only by the in-cluster Prometheus scraper.
+    server {
+        listen 9090;
+        server_tokens off;
+
+        location /metrics {
+            access_log off;
+            stub_status;
+        }
+
+        location / {
+            return 404;
+        }
+    }

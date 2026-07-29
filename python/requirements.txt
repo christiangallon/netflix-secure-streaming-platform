@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------------------
+# Runtime dependencies -- Netflix-inspired secure streaming platform
+# ---------------------------------------------------------------------------
+#
+# The four automation modules in this directory deliberately depend on nothing
+# outside boto3 and the Python standard library. That is a design decision, not
+# an oversight:
+#
+#   * The Lambda functions are packaged by Terraform's `archive_file` data
+#     source (see terraform/guardduty.tf), which zips these .py files directly.
+#     Zero third-party dependencies means zero build step, no Lambda layer to
+#     version, and no supply-chain surface for code that holds
+#     ec2:ModifyInstanceAttribute and iam:PutRolePolicy.
+#   * Slack notification uses urllib.request rather than `requests` for the
+#     same reason.
+#
+# boto3/botocore are ALREADY PROVIDED by the AWS Lambda Python runtime, so they
+# are pinned here for local development, unit tests and CI only. Pin ranges
+# rather than exact versions: the deployed runtime's boto3 is whatever AWS
+# ships, and pretending otherwise gives false confidence.
+#
+#   python3 -m venv .venv && source .venv/bin/activate
+#   pip install -r requirements.txt
+#
+# ---------------------------------------------------------------------------
+
+boto3>=1.34.0,<2.0.0
+botocore>=1.34.0,<2.0.0
+
+# ---------------------------------------------------------------------------
+# Development / CI extras
+# ---------------------------------------------------------------------------
+# Install with:  pip install -r requirements.txt -r requirements.txt  (the
+# extras below are commented out so that a production package build stays
+# dependency-free). Uncomment locally, or maintain a separate
+# requirements-dev.txt if your CI prefers that convention.
+#
+# pytest>=8.0.0                  # unit tests for the classifier / parser logic
+# moto[ec2,s3,sns]>=5.0.0        # AWS API mocking for containment tests
+# boto3-stubs[ec2,s3,sns,cloudwatch,autoscaling,iam]>=1.34.0  # type checking
+# mypy>=1.9.0
+# ruff>=0.4.0                    # lint + format (replaces flake8/black/isort)
+# bandit>=1.7.0                  # security linting for the responder code
+#
+# Every module in this directory is runnable offline with no AWS credentials:
+#
+#   python3 guardduty_processor.py       # is_blockable() + envelope parsing
+#   python3 traffic_monitor.py           # four classifier scenarios
+#   python3 content_access_auditor.py    # log parser + all five detectors
+#   python3 threat_response.py --help    # CLI contract (dry-run by default)
+#
+# These self-tests are the fastest way to review the decision logic without
+# standing up the platform, and they run in CI before any Terraform plan.

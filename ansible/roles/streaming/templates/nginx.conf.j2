@@ -1,0 +1,302 @@
+# {{ ansible_managed }}
+# ===========================================================================
+# Streaming origin -- nginx configuration
+# ===========================================================================
+# Managed by ansible/roles/streaming. Local edits are overwritten on the next
+# playbook run; change the role's defaults instead.
+#
+# This node is an ORIGIN, not an edge. It sits in a private subnet, is
+# reachable only from the ALB security group, and terminates TLS on
+# :{{ streaming_https_port }}. Public TLS, WAF, rate limiting at the edge, and
+# access logging to S3 all happen at the ALB. The limits configured here are
+# the second layer: they protect the node itself from anything that gets past
+# the edge, including traffic that originates inside the VPC.
+
+user                 nginx;
+worker_processes     {{ streaming_worker_processes }};
+worker_rlimit_nofile {{ streaming_worker_rlimit_nofile }};
+pid                  /run/nginx.pid;
+error_log            {{ streaming_error_log }} {{ streaming_error_log_level }};
+
+events {
+    worker_connections  {{ streaming_worker_connections }};
+    # epoll + multi_accept: segment delivery is a high-concurrency, low-CPU
+    # workload, so the goal is to keep as many sockets as possible in flight
+    # per worker rather than to spread work across more workers.
+    use                 epoll;
+    multi_accept        on;
+    accept_mutex        off;
+}
+
+http {
+    include             /etc/nginx/mime.types;
+    default_type        application/octet-stream;
+
+    # -----------------------------------------------------------------------
+    # Logging
+    # -----------------------------------------------------------------------
+    # JSON lines, because these logs are shipped to CloudWatch Logs and queried
+    # with Logs Insights (see the dashboard widget and the metric filters in
+    # terraform/cloudwatch.tf). A custom text format would require a brittle
+    # regex on the query side for no benefit.
+    log_format streaming_json escape=json
+        '{'
+        '"time":"$time_iso8601",'
+        '"remote_addr":"$remote_addr",'
+        '"xff":"$http_x_forwarded_for",'
+        '"request_method":"$request_method",'
+        '"uri":"$uri",'
+        '"status":$status,'
+        '"body_bytes":$body_bytes_sent,'
+        '"request_time":$request_time,'
+        '"upstream_cache_status":"$upstream_cache_status",'
+        '"user_agent":"$http_user_agent",'
+        '"tls_version":"$ssl_protocol",'
+        '"tls_cipher":"$ssl_cipher",'
+        '"host":"$host",'
+        '"instance":"{{ inventory_hostname }}"'
+        '}';
+
+{% if streaming_log_health_checks %}
+    access_log {{ streaming_access_log }} streaming_json;
+{% else %}
+    # Health checks fire every few seconds from three subnets. Excluding them
+    # keeps the signal-to-noise ratio of the log useful and keeps the
+    # CloudWatch Logs ingestion bill proportional to real viewer traffic.
+    map $uri $loggable {
+        default       1;
+        "/healthz"    0;
+        "/readyz"     0;
+    }
+    access_log {{ streaming_access_log }} streaming_json if=$loggable;
+{% endif %}
+
+    # -----------------------------------------------------------------------
+    # Transfer tuning for large sequential reads
+    # -----------------------------------------------------------------------
+    sendfile            on;
+    # tcp_nopush pairs with sendfile so full packets are emitted; tcp_nodelay
+    # ensures the *last* partial packet of a segment is not delayed waiting for
+    # more data, which would add up to 200ms to every segment's completion.
+    tcp_nopush          on;
+    tcp_nodelay         on;
+    aio                 threads;
+    directio            8m;
+    output_buffers      4 512k;
+
+    keepalive_timeout   {{ streaming_keepalive_timeout }}s;
+    keepalive_requests  {{ streaming_keepalive_requests }};
+
+    # Aggressively short read timeouts: a client that cannot send a complete
+    # request header in {{ streaming_client_header_timeout }}s is not a viewer,
+    # it is a slow-loris worker-slot squatter.
+    client_body_timeout    {{ streaming_client_body_timeout }}s;
+    client_header_timeout  {{ streaming_client_header_timeout }}s;
+    send_timeout           {{ streaming_send_timeout }}s;
+    client_max_body_size   {{ streaming_client_max_body_size }};
+    reset_timedout_connection on;
+
+    # Do not advertise the exact version to anything that reaches the origin.
+    server_tokens       off;
+
+    open_file_cache          max=20000 inactive=60s;
+    open_file_cache_valid    30s;
+    open_file_cache_min_uses 2;
+    open_file_cache_errors   off;
+
+    gzip                on;
+    gzip_types          application/vnd.apple.mpegurl application/dash+xml application/json text/plain;
+    # Never compress media segments: they are already compressed, so gzip
+    # burns CPU that should be spent on TLS and delivers no size reduction.
+    gzip_proxied        no-cache no-store private expired auth;
+    gzip_min_length     1024;
+
+    # -----------------------------------------------------------------------
+    # Abuse controls
+    # -----------------------------------------------------------------------
+    # $binary_remote_addr, not $remote_addr: four bytes per IPv4 entry instead
+    # of up to fifteen, which matters when the zone tracks hundreds of
+    # thousands of concurrent viewers.
+    limit_conn_zone  $binary_remote_addr zone=per_ip_conn:{{ streaming_limit_zone_size }};
+    limit_req_zone   $binary_remote_addr zone=per_ip_req:{{ streaming_limit_zone_size }} rate={{ streaming_limit_req_rate }};
+    limit_conn_status 429;
+    limit_req_status  429;
+    # Log rejections at warn so the metric filter in terraform/cloudwatch.tf
+    # can count them without trawling info-level noise.
+    limit_req_log_level  warn;
+    limit_conn_log_level warn;
+
+    # -----------------------------------------------------------------------
+    # Segment cache
+    # -----------------------------------------------------------------------
+    proxy_cache_path {{ streaming_cache_root }}
+                     levels=1:2
+                     keys_zone=segments:100m
+                     max_size={{ streaming_cache_max_size }}
+                     inactive={{ streaming_cache_inactive }}
+                     use_temp_path=off;
+
+    # -----------------------------------------------------------------------
+    # TLS
+    # -----------------------------------------------------------------------
+    ssl_certificate         {{ streaming_tls_dir }}/origin.crt;
+    ssl_certificate_key     {{ streaming_tls_dir }}/origin.key;
+    ssl_dhparam             {{ streaming_tls_dir }}/dhparam.pem;
+    # 1.2 and 1.3 only. The ALB negotiates 1.3 with the origin, so 1.2 exists
+    # purely as a fallback during a mid-deploy version skew.
+    ssl_protocols           TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_ciphers             ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    # A large, long-lived session cache is a real availability control here:
+    # without it, a scale-out event forces a full handshake for every viewer
+    # that lands on a new node at exactly the moment CPU is scarcest.
+    ssl_session_cache       shared:SSL:50m;
+    ssl_session_timeout     1d;
+    ssl_session_tickets     off;
+
+    # -----------------------------------------------------------------------
+    # Origin server
+    # -----------------------------------------------------------------------
+    server {
+        listen              {{ streaming_https_port }} ssl reuseport;
+        listen              [::]:{{ streaming_https_port }} ssl reuseport;
+        http2               on;
+        server_name         {{ streaming_server_name }};
+
+        root                {{ streaming_root }};
+
+        # Security headers. The origin sets them rather than relying on the
+        # edge so that they are present even on a direct-to-origin request
+        # made from inside the VPC during debugging -- if a header only exists
+        # at the edge, it is not a property of the service.
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options    "nosniff" always;
+        add_header X-Frame-Options           "DENY" always;
+        add_header Referrer-Policy           "no-referrer" always;
+        add_header Cross-Origin-Resource-Policy "same-site" always;
+
+        limit_conn per_ip_conn {{ streaming_limit_conn_per_ip }};
+        limit_req  zone=per_ip_req burst={{ streaming_limit_req_burst }} nodelay;
+
+        # -------------------------------------------------------------------
+        # Health and readiness
+        # -------------------------------------------------------------------
+        # Reachable from the VPC only -- the ALB health check comes from the
+        # public subnets, so exposing these to the world is unnecessary. The
+        # ALB target group points at /healthz (see terraform/ec2.tf).
+        location = /healthz {
+            allow {{ vpc_cidr }};
+            deny  all;
+            limit_req off;
+            limit_conn off;
+            default_type application/json;
+            try_files /healthz =503;
+        }
+
+        location = /readyz {
+            allow {{ vpc_cidr }};
+            deny  all;
+            limit_req off;
+            limit_conn off;
+            default_type application/json;
+            # Readiness differs from liveness: the node is ready only when the
+            # content root is actually populated. A node that is up but has an
+            # empty content root must not receive viewers.
+            try_files /manifests/.ready =503;
+        }
+
+        # -------------------------------------------------------------------
+        # Manifests
+        # -------------------------------------------------------------------
+        # Short TTL and a tighter rate limit. The manifest is the one request
+        # a player repeats on a fixed interval for the whole session, which
+        # makes it both the cheapest thing to serve stale by accident and the
+        # most attractive endpoint to hammer -- hence the dedicated WAF rate
+        # rule on /manifests/ as well.
+        location ^~ /manifests/ {
+            limit_req zone=per_ip_req burst=20 nodelay;
+            add_header Cache-Control "public, max-age={{ streaming_manifest_cache_max_age }}, must-revalidate" always;
+            types {
+                application/vnd.apple.mpegurl m3u8;
+                application/dash+xml          mpd;
+            }
+            try_files $uri =404;
+        }
+
+        # -------------------------------------------------------------------
+        # Media segments
+        # -------------------------------------------------------------------
+        # Immutable content: cache for a year and let the manifest control
+        # which segments a player asks for.
+        location ^~ /segments/ {
+            add_header Cache-Control "public, max-age={{ streaming_segment_cache_max_age }}, immutable" always;
+            add_header X-Cache-Status $upstream_cache_status always;
+            # Range support is mandatory: players seek, and a 200-with-whole-
+            # file response to a Range request wastes bandwidth per seek.
+            add_header Accept-Ranges "bytes" always;
+            aio       threads;
+            try_files $uri =404;
+        }
+
+        # -------------------------------------------------------------------
+        # Everything else
+        # -------------------------------------------------------------------
+        # Default deny. An origin should serve exactly two URI namespaces; a
+        # request for anything else is a probe, and answering it with a
+        # directory listing or a stack trace is how enumeration starts. These
+        # 403s are counted by the forbidden_segment_requests metric filter and
+        # alarm on a surge (Runbook 4.1).
+        location / {
+            deny all;
+        }
+
+        # Never serve dotfiles, backups or version-control leftovers, whatever
+        # ends up in the content root.
+        location ~ /\.(?!well-known) {
+            deny all;
+            access_log off;
+        }
+
+        location ~* \.(bak|old|orig|save|swp|tmp|conf|key|pem)$ {
+            deny all;
+        }
+
+        error_page 400 401 403 404 = @deny;
+        error_page 500 502 503 504 = @error;
+
+        location @deny {
+            internal;
+            default_type application/json;
+            return 403 '{"error":"forbidden"}';
+        }
+
+        location @error {
+            internal;
+            default_type application/json;
+            return 503 '{"error":"unavailable"}';
+        }
+    }
+
+    # -----------------------------------------------------------------------
+    # Metrics -- separate listener, VPC-only
+    # -----------------------------------------------------------------------
+    # On its own port so the monitoring security group can be allowed to reach
+    # metrics without being allowed to reach content, and so a metrics scrape
+    # can never be confused with viewer traffic in the access log.
+    server {
+        listen      127.0.0.1:8081;
+        listen      {{ ansible_facts['default_ipv4']['address'] | default('0.0.0.0') }}:8081;
+        server_name _;
+        access_log  off;
+
+        location = /nginx_status {
+            stub_status;
+            allow {{ vpc_cidr }};
+            deny  all;
+        }
+
+        location / {
+            deny all;
+        }
+    }
+}

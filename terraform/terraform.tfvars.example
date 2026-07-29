@@ -1,0 +1,75 @@
+###############################################################################
+# terraform.tfvars.example
+#
+# Copy to terraform.tfvars and adjust. NEVER commit the real terraform.tfvars —
+# it is excluded by .gitignore.
+#
+#   cp terraform.tfvars.example terraform.tfvars
+###############################################################################
+
+# --- Identity & placement ----------------------------------------------------
+project_name = "netflix-stream"
+environment  = "prod"
+owner        = "cloud-security-engineering"
+aws_region   = "us-east-1"
+
+# --- Networking --------------------------------------------------------------
+vpc_cidr                  = "10.40.0.0/16"
+availability_zone_count   = 3
+enable_nat_gateway_per_az = true
+
+# Corporate / monitoring ranges exempt from WAF rate limiting.
+trusted_admin_cidrs = ["10.0.0.0/8"]
+
+# Territories blocked at the edge (sanctions / no distribution licence).
+blocked_country_codes = ["KP", "IR", "SY", "CU"]
+
+# --- Origin streaming fleet --------------------------------------------------
+streaming_instance_type          = "c6i.xlarge"
+streaming_asg_min_size           = 3
+streaming_asg_desired_capacity   = 3
+streaming_asg_max_size           = 30
+streaming_target_cpu_utilization = 55
+
+# --- EKS ---------------------------------------------------------------------
+eks_cluster_version     = "1.29"
+eks_node_instance_types = ["t3.large"]
+eks_node_min_size       = 2
+eks_node_desired_size   = 3
+eks_node_max_size       = 10
+
+# Leave empty for a fully private API endpoint (recommended). To reach the API
+# from a bastion or CI runner, add its egress IP as a /32 — never 0.0.0.0/0.
+eks_public_access_cidrs = []
+
+# --- Aurora ------------------------------------------------------------------
+aurora_engine_version        = "15.4"
+aurora_instance_class        = "db.r6g.large"
+aurora_reader_count          = 2
+aurora_database_name         = "subscribers"
+aurora_master_username       = "stream_admin"
+aurora_backup_retention_days = 14
+aurora_deletion_protection   = true
+
+# ARN of the AWS-managed Secrets Manager rotation Lambda for RDS PostgreSQL.
+# Deploy SecretsManagerRDSPostgreSQLRotationSingleUser from the Serverless
+# Application Repository once per account, then paste the ARN here.
+# Only used when environment == "prod".
+aurora_rotation_lambda_arn = ""
+
+# --- Detection, response & observability ------------------------------------
+security_alert_emails = [
+  # "cloud-security@example.com",
+  # "oncall-platform@example.com",
+]
+
+waf_rate_limit_per_5min    = 2000
+flow_log_retention_days    = 90
+log_retention_days         = 90
+cpu_alarm_threshold        = 80
+error_rate_alarm_threshold = 50
+
+# Optional. Prefer sourcing this from an environment variable so the webhook
+# never lands in a file:
+#   export TF_VAR_slack_webhook_url="https://hooks.slack.com/services/..."
+slack_webhook_url = ""

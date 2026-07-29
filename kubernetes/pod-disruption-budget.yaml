@@ -1,0 +1,36 @@
+---
+# ---------------------------------------------------------------------------
+# PodDisruptionBudget for the streaming API
+#
+# minAvailable is expressed as a percentage rather than a count so it scales
+# with the HPA: at 3 replicas it permits 1 disruption, at 40 replicas it
+# permits 13. A fixed `minAvailable: 2` would allow 38 of 40 pods to be drained
+# simultaneously during a node-group upgrade.
+#
+# This budget is what makes `kubectl drain`, EKS managed node group upgrades
+# and Karpenter/cluster-autoscaler consolidation safe: voluntary evictions are
+# refused once the budget would be violated.
+#
+# It does NOT protect against involuntary disruption (node hardware failure,
+# kernel panic, AZ loss) — topologySpreadConstraints in the Deployment cover
+# that case.
+# ---------------------------------------------------------------------------
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: streaming-api
+  namespace: streaming
+  labels:
+    app.kubernetes.io/name: streaming-api
+  annotations:
+    description: >-
+      Keep at least 2/3 of streaming API pods serving during any voluntary
+      disruption (node upgrade, drain, autoscaler consolidation).
+spec:
+  minAvailable: 67%
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: streaming-api
+  # If every pod is already unhealthy the budget would deadlock the drain and
+  # block recovery. AlwaysAllow lets the eviction proceed in that case.
+  unhealthyPodEvictionPolicy: AlwaysAllow

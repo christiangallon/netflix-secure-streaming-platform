@@ -1,0 +1,127 @@
+---
+# ===========================================================================
+# Playbook: host hardening for the streaming fleet
+# ===========================================================================
+# Usage:
+#   ansible-playbook playbooks/security_hardening.yml
+#   ansible-playbook playbooks/security_hardening.yml --check --diff   # audit
+#   ansible-playbook playbooks/security_hardening.yml --tags audit,ssh
+#
+# Run this in --check mode as a compliance audit: every task is idempotent, so
+# a clean check run with zero changed tasks is machine-readable evidence that
+# the fleet still matches the baseline. That is the cheapest continuous-
+# compliance mechanism available and it needs no extra tooling.
+#
+# Unlike streaming_server.yml this playbook does NOT drain nodes. Nothing here
+# interrupts request handling: sysctl changes apply live, auditd rules load
+# without touching nginx, and sshd is not carrying traffic. Draining the fleet
+# for a hardening run would add risk rather than remove it.
+
+- name: Harden streaming origin nodes
+  hosts: role_streaming_origin
+  become: true
+  serial: "33%"
+  max_fail_percentage: 0
+  gather_facts: true
+
+  vars:
+    # Hardening changes must be visible in the audit trail even when the run is
+    # otherwise silent.
+    announce_run_to_cloudwatch: true
+
+  pre_tasks:
+    - name: Capture the pre-hardening posture
+      # Recorded before any change so the play output is a genuine before/after
+      # pair rather than a claim.
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          printf 'sshd=%s ' "$(systemctl is-active sshd 2>/dev/null || echo inactive)"
+          printf 'auditd=%s ' "$(systemctl is-active auditd 2>/dev/null || echo inactive)"
+          printf 'syncookies=%s ' "$(sysctl -n net.ipv4.tcp_syncookies 2>/dev/null || echo '?')"
+          printf 'aslr=%s ' "$(sysctl -n kernel.randomize_va_space 2>/dev/null || echo '?')"
+          printf 'audit_rules=%s' "$(auditctl -l 2>/dev/null | wc -l)"
+        executable: /bin/bash
+      register: posture_before
+      changed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Report the pre-hardening posture
+      ansible.builtin.debug:
+        msg: "BEFORE {{ inventory_hostname }}: {{ posture_before.stdout }}"
+      tags: [always]
+
+  roles:
+    - role: security
+      tags: [security, cis]
+
+  post_tasks:
+    - name: Capture the post-hardening posture
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          printf 'sshd=%s ' "$(systemctl is-active sshd 2>/dev/null || echo inactive)"
+          printf 'auditd=%s ' "$(systemctl is-active auditd 2>/dev/null || echo inactive)"
+          printf 'syncookies=%s ' "$(sysctl -n net.ipv4.tcp_syncookies 2>/dev/null || echo '?')"
+          printf 'aslr=%s ' "$(sysctl -n kernel.randomize_va_space 2>/dev/null || echo '?')"
+          printf 'audit_rules=%s' "$(auditctl -l 2>/dev/null | wc -l)"
+        executable: /bin/bash
+      register: posture_after
+      changed_when: false
+      check_mode: false
+      tags: [always]
+
+    - name: Report the hardening delta
+      ansible.builtin.debug:
+        msg:
+          - "BEFORE {{ inventory_hostname }}: {{ posture_before.stdout }}"
+          - "AFTER  {{ inventory_hostname }}: {{ posture_after.stdout }}"
+      tags: [always]
+
+    - name: Confirm the origin is still serving after hardening
+      # The point of this check is to catch a hardening change that silently
+      # broke delivery -- an overly tight sysctl, a permissions change that
+      # nginx cannot read through, a blacklisted module the kernel needed. A
+      # "hardened" node that no longer serves segments is an outage, not a win.
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ streaming_https_port }}/healthz"
+        validate_certs: false
+        status_code: 200
+      register: post_harden_health
+      retries: 3
+      delay: 5
+      until: post_harden_health.status == 200
+      changed_when: false
+      failed_when: post_harden_health.status != 200
+      tags: [verify]
+
+    - name: Emit a hardening-run marker metric
+      # A metric rather than only log output, so "when was this fleet last
+      # hardened?" is answerable from the dashboard instead of from someone's
+      # shell history. Absence of this datapoint is itself the alert.
+      ansible.builtin.command:
+        cmd: >-
+          aws cloudwatch put-metric-data
+          --namespace {{ cloudwatch_metric_namespace }}
+          --metric-name HardeningRunCompleted
+          --value 1
+          --unit Count
+          --dimensions InstanceId={{ instance_id }},Environment={{ environment_name }}
+          --region {{ aws_region }}
+      changed_when: true
+      failed_when: false
+      when:
+        - announce_run_to_cloudwatch
+        - not ansible_check_mode
+        - instance_id is defined
+      tags: [report]
+
+    - name: Final compliance summary
+      ansible.builtin.debug:
+        msg: >-
+          {{ ansible_play_hosts | length }} host(s) hardened in this batch.
+          In --check mode, zero "changed" tasks above is your evidence that the
+          CIS baseline has not drifted.
+      run_once: true
+      tags: [always]

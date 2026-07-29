@@ -1,0 +1,166 @@
+---
+# ===========================================================================
+# Zero-trust pod networking
+#
+# Enforced by the VPC CNI network policy engine, which is enabled with
+# NETWORK_POLICY_ENFORCING_MODE=strict in terraform/eks.tf. In strict mode a
+# pod has NO connectivity until a policy admits it, so ordering matters:
+# apply this file before (or with) the Deployment.
+#
+# Policy set:
+#   1. default-deny-all        baseline: deny every ingress and egress
+#   2. allow-dns               every pod needs CoreDNS
+#   3. streaming-api-ingress   only the ALB and Prometheus may reach the API
+#   4. streaming-api-egress    API may reach Aurora (5432) + AWS APIs (443)
+#   5. deny-metadata-access    explicitly block the IMDS address
+# ===========================================================================
+
+# --- 1: default deny -------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: streaming
+  annotations:
+    description: >-
+      Baseline deny for all pods in the namespace. Every allowed flow must be
+      granted explicitly by a policy below.
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+
+---
+# --- 2: DNS ---------------------------------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: streaming
+  annotations:
+    description: Allow all pods to resolve names via CoreDNS in kube-system.
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+---
+# --- 3: ingress to the streaming API -------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: streaming-api-ingress
+  namespace: streaming
+  annotations:
+    description: >-
+      Admit HTTP from the ALB (which reaches pod IPs directly with
+      target-type=ip) and metrics scrapes from the monitoring namespace only.
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: streaming-api
+  policyTypes:
+    - Ingress
+  ingress:
+    # ALB target-type=ip sends traffic from ENIs inside the VPC CIDR. Narrow
+    # this to the public subnet CIDRs (where the ALB ENIs live) rather than the
+    # whole VPC.
+    - from:
+        - ipBlock:
+            cidr: 10.40.0.0/20
+        - ipBlock:
+            cidr: 10.40.16.0/20
+        - ipBlock:
+            cidr: 10.40.32.0/20
+      ports:
+        - protocol: TCP
+          port: 8080
+
+    # Prometheus / OTEL collector scraping the metrics port.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 9090
+
+---
+# --- 4: egress from the streaming API ------------------------------------
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: streaming-api-egress
+  namespace: streaming
+  annotations:
+    description: >-
+      The API may reach Aurora in the isolated subnets and AWS APIs on 443
+      (S3, Secrets Manager, STS, KMS) through VPC endpoints. Nothing else.
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: streaming-api
+  policyTypes:
+    - Egress
+  egress:
+    # Aurora PostgreSQL — isolated subnets only.
+    - to:
+        - ipBlock:
+            cidr: 10.40.96.0/20
+        - ipBlock:
+            cidr: 10.40.112.0/20
+        - ipBlock:
+            cidr: 10.40.128.0/20
+      ports:
+        - protocol: TCP
+          port: 5432
+
+    # AWS service endpoints on 443. The IMDS /32 is excepted so this rule can
+    # never be used to reach instance credentials.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.169.254/32
+              - 169.254.170.2/32
+      ports:
+        - protocol: TCP
+          port: 443
+
+---
+# --- 5: explicit IMDS deny -----------------------------------------------
+# Belt-and-braces alongside the `except` block above and the hop-limit-1 IMDS
+# configuration on the node launch template. Pods authenticate via IRSA; any
+# attempt to reach 169.254.169.254 is either a misconfigured SDK or an active
+# credential-theft attempt.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-instance-metadata-access
+  namespace: streaming
+  annotations:
+    description: Deny all pod egress to the EC2 instance metadata service.
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16

@@ -1,0 +1,94 @@
+# ---------------------------------------------------------------------------
+# Terraform
+# ---------------------------------------------------------------------------
+# Provider plugins and module caches are machine-specific and huge.
+.terraform/
+.terraform.tfstate.lock.info
+
+# State must never live in git - it contains resource IDs, endpoints and, for
+# some resources, sensitive attribute values. Use the S3 + DynamoDB backend
+# described in terraform/providers.tf instead.
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+
+# Real variable values (account IDs, CIDR allow-lists, alert e-mail addresses).
+# Only terraform.tfvars.example is committed.
+terraform.tfvars
+*.auto.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+
+# Plan artefacts can be reverse-engineered back into secrets.
+*.tfplan
+*.tfplan.*
+plan.out
+
+# NOTE: .terraform.lock.hcl IS committed on purpose - pinning provider hashes
+# is a supply-chain control, not a build artefact.
+
+# Lambda build output produced by archive_file / CI packaging.
+terraform/build/
+*.zip
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ---------------------------------------------------------------------------
+# Ansible
+# ---------------------------------------------------------------------------
+*.retry
+ansible/inventory/.cache/
+/tmp/ansible_*
+ansible/facts_cache/
+# Vaulted values are committed encrypted; plaintext dumps never are.
+*.vault.decrypted
+
+# ---------------------------------------------------------------------------
+# Credentials / secrets - defence in depth against accidental commits
+# ---------------------------------------------------------------------------
+.env
+.env.*
+*.pem
+*.key
+!ansible/roles/*/files/*.pub
+credentials
+aws_credentials
+kubeconfig
+*.kubeconfig
+
+# ---------------------------------------------------------------------------
+# Editors / OS
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ---------------------------------------------------------------------------
+# Generated document renders
+# ---------------------------------------------------------------------------
+# Markdown in docs/ is the source of truth; PDF/DOCX renders are build output.
+docs/*.pdf
+docs/*.docx

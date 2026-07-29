@@ -1,0 +1,113 @@
+# {{ ansible_managed }}
+# ===========================================================================
+# Hardened sshd configuration -- streaming origin nodes
+# ===========================================================================
+# IMPORTANT CONTEXT: on this platform sshd is configured and then STOPPED and
+# DISABLED (see roles/security/tasks/main.yml). Operator access is AWS Systems
+# Manager Session Manager, and no security group anywhere in
+# terraform/security_groups.tf permits inbound port 22.
+#
+# This file exists anyway because defence in depth means assuming one of those
+# controls will be removed by mistake -- someone widens a security group during
+# an incident, or a future AMI ships sshd enabled. When that happens, the
+# daemon that becomes reachable should already be as close to unusable by an
+# attacker as a daemon can be.
+#
+# CIS Amazon Linux 2023 Benchmark section 5.1 alignment.
+
+# --- Network ---------------------------------------------------------------
+Port {{ security_ssh_port }}
+AddressFamily inet
+# Bind to the private address only. Never listen on a public interface even if
+# one is somehow attached.
+ListenAddress {{ ansible_facts['default_ipv4']['address'] | default('0.0.0.0') }}
+
+# --- Protocol and host keys ------------------------------------------------
+# Ed25519 and RSA only. DSA and ECDSA-with-NIST-curves are excluded: DSA is
+# broken, and the NIST curves have no advantage here over Ed25519.
+HostKey /etc/ssh/ssh_host_ed25519_key
+HostKey /etc/ssh/ssh_host_rsa_key
+
+# --- Cryptography -----------------------------------------------------------
+# Explicit allow-lists, not the distro defaults. Everything below is AEAD or
+# encrypt-then-MAC; CBC modes and the SHA-1 based MACs are excluded because of
+# the Terrapin/CBC and length-extension classes of attack.
+KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group-exchange-sha256
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com,aes256-ctr,aes128-ctr
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,umac-128-etm@openssh.com
+HostKeyAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256
+PubkeyAcceptedAlgorithms ssh-ed25519,ssh-ed25519-cert-v01@openssh.com,rsa-sha2-512,rsa-sha2-256
+
+# --- Authentication ---------------------------------------------------------
+# Keys only. Password authentication on an internet-adjacent fleet is a brute
+# -force target, and GuardDuty's SSHBruteForce finding exists precisely because
+# it is so commonly left on.
+PermitRootLogin no
+PasswordAuthentication no
+PermitEmptyPasswords no
+ChallengeResponseAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+PubkeyAuthentication yes
+HostbasedAuthentication no
+IgnoreRhosts yes
+IgnoreUserKnownHosts yes
+UsePAM yes
+
+# Only members of an explicit group may authenticate, and that group is empty
+# by default. An account that is created later does not silently gain SSH
+# access.
+AllowGroups {{ security_ssh_allow_groups }}
+DenyUsers root nginx {{ streaming_service_user | default('streaming') }}
+
+MaxAuthTries {{ security_ssh_max_auth_tries }}
+MaxSessions {{ security_ssh_max_sessions }}
+MaxStartups 10:30:60
+LoginGraceTime {{ security_ssh_login_grace_time }}
+
+# --- Session limits ---------------------------------------------------------
+# Idle sessions are terminated after {{ security_ssh_client_alive_interval }}s
+# with no keepalive response. An abandoned session is a free foothold.
+ClientAliveInterval {{ security_ssh_client_alive_interval }}
+ClientAliveCountMax {{ security_ssh_client_alive_count_max }}
+TCPKeepAlive no
+
+# --- Forwarding and tunnelling ---------------------------------------------
+# All disabled. Port forwarding through a bastion-less origin is exactly how an
+# attacker would pivot from a single compromised host into the isolated
+# database tier, and agent forwarding lets them reuse the operator's key.
+AllowAgentForwarding no
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+PermitTunnel no
+X11Forwarding no
+PermitUserRC no
+DisableForwarding yes
+
+# --- Environment ------------------------------------------------------------
+# A client must not be able to inject environment variables (LD_PRELOAD, for
+# example) into the session.
+PermitUserEnvironment no
+AcceptEnv LANG LC_*
+
+# --- Logging ----------------------------------------------------------------
+# VERBOSE logs the key fingerprint used for each authentication, which is the
+# difference between "someone logged in" and "this specific key logged in".
+SyslogFacility AUTHPRIV
+LogLevel VERBOSE
+
+# --- Banner -----------------------------------------------------------------
+Banner /etc/issue.net
+PrintMotd no
+PrintLastLog yes
+
+# --- Subsystems -------------------------------------------------------------
+# SFTP with per-file logging, so file transfers are auditable rather than
+# invisible.
+Subsystem sftp /usr/libexec/openssh/sftp-server -f AUTHPRIV -l INFO
+
+# --- Misc -------------------------------------------------------------------
+StrictModes yes
+Compression no
+UseDNS no

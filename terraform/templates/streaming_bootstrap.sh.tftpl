@@ -1,0 +1,141 @@
+#!/bin/bash
+###############################################################################
+# streaming_bootstrap.sh — origin streaming node bootstrap (Amazon Linux 2023)
+#
+# Rendered by Terraform (see ec2.tf). Keeps only the minimum needed to make the
+# node ALB-healthy and observable; full configuration is applied by the Ansible
+# roles in ansible/roles/ once the node registers with SSM.
+###############################################################################
+set -euo pipefail
+
+exec > >(tee /var/log/bootstrap.log | logger -t streaming-bootstrap -s 2>/dev/console) 2>&1
+
+PROJECT="${project_name}"
+ENVIRONMENT="${environment}"
+REGION="${aws_region}"
+CONTENT_BUCKET="${content_bucket}"
+LOG_GROUP="${log_group}"
+METRIC_NAMESPACE="${metric_namespace}"
+
+echo "[bootstrap] starting for $PROJECT/$ENVIRONMENT in $REGION"
+
+# --- Base packages ----------------------------------------------------------
+dnf -y update --security
+dnf -y install nginx amazon-cloudwatch-agent amazon-ssm-agent jq awscli-2 \
+  chrony audit
+
+systemctl enable --now amazon-ssm-agent
+systemctl enable --now chronyd
+systemctl enable --now auditd
+
+# --- Kernel tuning for high-concurrency segment delivery --------------------
+cat > /etc/sysctl.d/99-streaming.conf <<'SYSCTL'
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 65535
+net.ipv4.ip_local_port_range = 10240 65535
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.ipv4.tcp_slow_start_after_idle = 0
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+# SYN flood mitigation at the host level (WAF handles L7)
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.log_martians = 1
+SYSCTL
+sysctl --system
+
+# File descriptor limits — each active viewer holds a socket.
+cat > /etc/security/limits.d/99-streaming.conf <<'LIMITS'
+*  soft  nofile  200000
+*  hard  nofile  200000
+LIMITS
+
+# --- Minimal TLS material so the ALB health check succeeds immediately ------
+install -d -m 0700 /etc/nginx/tls
+openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
+  -keyout /etc/nginx/tls/origin.key \
+  -out /etc/nginx/tls/origin.crt \
+  -subj "/CN=$(hostname -f)" 2>/dev/null
+chmod 0600 /etc/nginx/tls/origin.key
+
+# --- Placeholder origin config (Ansible replaces this with nginx.conf.j2) ---
+cat > /etc/nginx/conf.d/origin.conf <<NGINX
+server {
+    listen 8443 ssl;
+    http2 on;
+
+    ssl_certificate     /etc/nginx/tls/origin.crt;
+    ssl_certificate_key /etc/nginx/tls/origin.key;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    server_tokens off;
+    add_header X-Content-Type-Options nosniff always;
+
+    location /healthz {
+        access_log off;
+        return 200 "ok\n";
+    }
+
+    location / {
+        return 503 "origin not yet configured by ansible\n";
+    }
+}
+NGINX
+
+nginx -t
+systemctl enable --now nginx
+
+# --- CloudWatch agent -------------------------------------------------------
+INSTANCE_ID=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" \
+  -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+  | xargs -I{} curl -s -H "X-aws-ec2-metadata-token: {}" \
+    http://169.254.169.254/latest/meta-data/instance-id)
+
+cat > /opt/aws/amazon-cloudwatch-agent/etc/config.json <<CWCONF
+{
+  "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+  "metrics": {
+    "namespace": "$METRIC_NAMESPACE",
+    "append_dimensions": {
+      "InstanceId": "\$${aws:InstanceId}",
+      "AutoScalingGroupName": "\$${aws:AutoScalingGroupName}"
+    },
+    "metrics_collected": {
+      "cpu":    { "measurement": ["cpu_usage_active", "cpu_usage_iowait"], "totalcpu": true },
+      "mem":    { "measurement": ["mem_used_percent", "mem_available"] },
+      "disk":   { "measurement": ["used_percent"], "resources": ["/"] },
+      "diskio": { "measurement": ["io_time", "read_bytes", "write_bytes"] },
+      "net":    { "measurement": ["bytes_sent", "bytes_recv"] },
+      "netstat":{ "measurement": ["tcp_established", "tcp_time_wait"] }
+    }
+  },
+  "logs": {
+    "logs_collected": {
+      "files": {
+        "collect_list": [
+          { "file_path": "/var/log/nginx/access.log", "log_group_name": "$LOG_GROUP", "log_stream_name": "$INSTANCE_ID/nginx-access" },
+          { "file_path": "/var/log/nginx/error.log",  "log_group_name": "$LOG_GROUP", "log_stream_name": "$INSTANCE_ID/nginx-error" },
+          { "file_path": "/var/log/audit/audit.log",  "log_group_name": "$LOG_GROUP", "log_stream_name": "$INSTANCE_ID/auditd" },
+          { "file_path": "/var/log/bootstrap.log",    "log_group_name": "$LOG_GROUP", "log_stream_name": "$INSTANCE_ID/bootstrap" }
+        ]
+      }
+    }
+  }
+}
+CWCONF
+
+/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+  -a fetch-config -m ec2 -s -c file:/opt/aws/amazon-cloudwatch-agent/etc/config.json
+
+# --- Warm the local segment cache from the content bucket -------------------
+install -d -m 0755 /var/cache/streaming
+aws s3 sync "s3://$CONTENT_BUCKET/manifests/" /var/cache/streaming/manifests/ \
+  --region "$REGION" --only-show-errors || \
+  echo "[bootstrap] manifest warm-up skipped (bucket empty)"
+
+echo "[bootstrap] complete"
